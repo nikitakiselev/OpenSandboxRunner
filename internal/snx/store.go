@@ -58,6 +58,15 @@ func initSchema(db *sql.DB) error {
 			return err
 		}
 	}
+	var pendingTree bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace') WHERE name='pending_tree')").Scan(&pendingTree); err != nil {
+		return err
+	}
+	if !pendingTree {
+		if _, err = tx.Exec("ALTER TABLE workspace ADD COLUMN pending_tree TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

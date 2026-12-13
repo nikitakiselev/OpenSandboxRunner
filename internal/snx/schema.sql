@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS workspace (
     state TEXT NOT NULL DEFAULT 'empty',
     requested_sha TEXT NOT NULL DEFAULT '',
     active_sha TEXT NOT NULL DEFAULT '',
+    pending_tree TEXT NOT NULL DEFAULT '',
     phase TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     error TEXT NOT NULL DEFAULT '',

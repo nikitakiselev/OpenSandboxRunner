@@ -37,11 +37,11 @@ git init -q --bare --initial-branch=main /var/lib/snx/repo.git
 `
 
 func (s *Service) bootstrap(ctx context.Context, id string) error {
-	if err := s.phase(ctx, id, "bootstrap", WorkspacePreparing, "", nil); err != nil {
+	if err := s.phase(ctx, id, "bootstrap", WorkspacePreparing, "", "", nil); err != nil {
 		return err
 	}
 	if err := s.workspaceCommand(ctx, id, "bootstrap", "/", "", bootstrapScript); err != nil {
-		return s.phase(ctx, id, "bootstrap", WorkspaceFailed, "", err)
+		return s.phase(ctx, id, "bootstrap", WorkspaceFailed, "", "", err)
 	}
 	return s.hook(ctx, id, "post-create", "", "/workspace")
 }
@@ -71,35 +71,70 @@ mv -Tf "/.snx-$3" /workspace
 
 var fullSHA = regexp.MustCompile("^[0-9a-f]{40}$")
 
-func (s *Service) prepare(ctx context.Context, id, sha string) error {
+func (s *Service) prepare(ctx context.Context, id, sha, owner string) error {
+	res, err := s.db.sql.ExecContext(ctx, `UPDATE operations SET phase='workspace'
+ WHERE id=? AND owner=? AND phase IN ('prepare','receive')
+ AND EXISTS(SELECT 1 FROM sandboxes WHERE id=? AND state='running')`, id, owner, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fault("busy", id, ErrBusy)
+	}
+	ctx = context.WithValue(ctx, workspaceOwner{}, owner)
+	return s.checkout(ctx, id, sha, "")
+}
+
+var errTreeGone = errors.New("prepared worktree missing")
+
+// A failed verify or rename leaves the successful post-checkout hook's
+// tree available for retry. A confirmed stop can have pruned it.
+func (s *Service) resumeCheckout(ctx context.Context, id string, w Workspace) error {
+	sha := w.RequestedSHA
+	var dir string
+	if err := s.db.sql.QueryRowContext(ctx, "SELECT pending_tree FROM workspace WHERE id=? AND requested_sha=?", id, sha).Scan(&dir); err != nil {
+		return err
+	}
+	if dir != "" {
+		const check = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 44; fi
+test -d "$1" && test ! -L "$1"`
+		err := s.workspaceCommand(ctx, id, "check-tree", "/", sha, check, dir)
+		if errors.Is(err, errTreeGone) {
+			dir = ""
+		} else if err != nil {
+			return s.phase(ctx, id, w.Phase, WorkspaceFailed, sha, dir, err)
+		}
+	}
+	return s.checkout(ctx, id, sha, dir)
+}
+
+func (s *Service) checkout(ctx context.Context, id, sha, dir string) error {
 	if !fullSHA.MatchString(sha) {
 		return fault("invalid_request", id, errors.New("full commit SHA required"))
 	}
-	if ctx.Value(workspaceOwner{}) == nil {
-		var owner string
-		err := s.db.sql.QueryRowContext(ctx, `UPDATE operations SET phase='workspace' WHERE id=? AND phase IN ('prepare','receive','workspace') RETURNING owner`, id).Scan(&owner)
-		if err != nil {
-			return err
-		}
-		ctx = context.WithValue(ctx, workspaceOwner{}, owner)
-	}
-	token := newToken()
-	dir := "/var/lib/snx/trees/snx-" + token
 	step := func(name, cwd, script string) error {
-		if err := s.phase(ctx, id, name, WorkspacePreparing, sha, nil); err != nil {
+		if err := s.phase(ctx, id, name, WorkspacePreparing, sha, dir, nil); err != nil {
 			return err
 		}
-		if err := s.workspaceCommand(ctx, id, name, cwd, sha, script, sha, dir, token); err != nil {
-			return s.phase(ctx, id, name, WorkspaceFailed, sha, err)
+		if err := s.workspaceCommand(ctx, id, name, cwd, sha, script, sha, dir, newToken()); err != nil {
+			return s.phase(ctx, id, name, WorkspaceFailed, sha, dir, err)
 		}
 		return nil
 	}
-	if err := step("checkout", "/", checkoutScript); err != nil {
-		return err
+	if dir == "" {
+		dir = "/var/lib/snx/trees/snx-" + newToken()
+		if err := step("checkout", "/", checkoutScript); err != nil {
+			return err
+		}
+		if err := s.hook(ctx, id, "post-checkout", sha, dir); err != nil {
+			return err
+		}
 	}
-	if err := s.hook(ctx, id, "post-checkout", sha, dir); err != nil {
-		return err
-	}
+	// The candidate can change between attempts, so always verify before rename.
 	if err := step("verify", dir, verifyScript); err != nil {
 		return err
 	}
@@ -111,12 +146,12 @@ func (s *Service) prepare(ctx context.Context, id, sha string) error {
 		return err
 	}
 	if initialized {
-		return s.phase(ctx, id, "", WorkspaceReady, sha, nil)
+		return s.phase(ctx, id, "", WorkspaceReady, sha, "", nil)
 	}
 	return s.hook(ctx, id, "post-init", sha, "/workspace")
 }
 
-func (s *Service) phase(ctx context.Context, id, name string, state WorkspaceState, sha string, cause error) error {
+func (s *Service) phase(ctx context.Context, id, name string, state WorkspaceState, sha, dir string, cause error) error {
 	msg := ""
 	if cause != nil {
 		msg = cause.Error()
@@ -124,10 +159,10 @@ func (s *Service) phase(ctx context.Context, id, name string, state WorkspaceSta
 	// Publish the active SHA before post-init or directly on subsequent
 	// deliveries. A failed checkout retains the previous SHA.
 	res, err := s.db.sql.ExecContext(context.WithoutCancel(ctx), `UPDATE workspace SET
- state=?,phase=?,requested_sha=?,error=?,updated_at=?,
+ state=?,phase=?,requested_sha=?,pending_tree=?,error=?,updated_at=?,
  active_sha=CASE WHEN ? THEN ? ELSE active_sha END
  WHERE id=? AND EXISTS(SELECT 1 FROM operations WHERE id=? AND owner=?)`,
-		state, name, sha, msg, s.now().UTC().Format(time.RFC3339Nano),
+		state, name, sha, dir, msg, s.now().UTC().Format(time.RFC3339Nano),
 		state == WorkspaceReady || state == WorkspaceInitializing, sha, id, id, ctx.Value(workspaceOwner{}))
 	if err == nil {
 		var n int64
@@ -164,8 +199,10 @@ func (s *Service) Retry(ctx context.Context, id string) (Sandbox, error) {
 			return b, fault("conflict", id, errors.New("active SHA does not match failed init"))
 		}
 		err = s.hook(ctx, id, "post-init", w.ActiveSHA, "/workspace")
+	case "verify", "activate":
+		err = s.resumeCheckout(ctx, id, w)
 	default:
-		err = s.prepare(ctx, id, w.RequestedSHA)
+		err = s.checkout(ctx, id, w.RequestedSHA, "")
 	}
 	b, readErr := s.Inspect(ctx, id)
 	return b, errors.Join(err, readErr)
@@ -194,7 +231,7 @@ func (s *Service) interruptWorkspace(ctx context.Context, tx *sql.Tx, id string,
  OR EXISTS(SELECT 1 FROM operations WHERE id=? AND phase IN ('workspace','workspace-run')))`, now, id, id); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase='workspace' OR (phase='workspace-run' AND ?))`, id, stopped)
+	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase='workspace' OR (phase IN ('workspace-run','prepare') AND ?))`, id, stopped)
 	return err
 }
 

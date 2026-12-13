@@ -18,10 +18,10 @@ import (
 func (f *testFixture) prepare(t *testing.T, id, sha string) error {
 	t.Helper()
 	ctx := t.Context()
-	release, err := f.s.claim(ctx, id, "prepare")
+	owner, release, err := f.s.claim(ctx, id, "prepare")
 	require.NoError(t, err)
 	defer release()
-	return f.s.prepare(ctx, id, sha)
+	return f.s.prepare(ctx, id, sha, owner)
 }
 
 func TestHookRetry(t *testing.T) {
@@ -314,4 +314,98 @@ func TestPruneRefusesSymlinkParent(t *testing.T) {
 	require.NoError(t, os.Symlink("/var/lib/snx/trees/empty", root+"/workspace"))
 	require.Error(t, pruneTrees(treeFiles{root}, "sandbox"))
 	require.DirExists(t, outside+"/trees/"+name)
+}
+
+func TestPrepareRejectsStaleClaim(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	owner, release, err := f.s.claim(ctx, id, "prepare")
+	require.NoError(t, err)
+	require.NoError(t, f.s.Stop(ctx, id))
+	require.NoError(t, f.s.Start(ctx, id))
+	_, next, err := f.s.claim(ctx, id, "receive")
+	require.NoError(t, err)
+	defer next()
+	release()
+	require.ErrorIs(t, f.s.prepare(ctx, id, strings.Repeat("a", 40), owner), ErrBusy)
+	b, err := f.s.Inspect(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, WorkspaceEmpty, b.Workspace.State)
+	require.Empty(t, b.Workspace.RequestedSHA)
+	var phase string
+	require.NoError(t, f.db.sql.QueryRow("SELECT phase FROM operations WHERE id=?", id).Scan(&phase))
+	require.Equal(t, "receive", phase)
+	require.Zero(t, f.host.calls["checkout"])
+}
+
+func TestRetryPreparedTree(t *testing.T) {
+	for _, step := range []string{"verify", "activate"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, f := t.Context(), fixture(t)
+			id := f.running(t)
+			sha := strings.Repeat("a", 40)
+			f.host.exits[step] = []int{1, 0}
+			require.Error(t, f.prepare(t, id, sha))
+			b, err := f.s.Inspect(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, step, b.Workspace.Phase)
+			require.Empty(t, b.Workspace.ActiveSHA)
+			f.reopen(t)
+			require.NoError(t, f.s.Recover(ctx))
+			b, err = f.s.Retry(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, WorkspaceReady, b.Workspace.State)
+			require.Equal(t, sha, b.Workspace.ActiveSHA)
+			require.Equal(t, 1, f.host.calls["post-checkout"])
+			require.Equal(t, 1, f.host.calls["checkout"])
+			require.Equal(t, 2, f.host.calls["verify"])
+			require.Equal(t, 1, f.host.calls["post-init"])
+		})
+	}
+}
+
+func TestRetryPrunedTree(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	sha := strings.Repeat("a", 40)
+	f.host.exits["activate"] = []int{1, 0}
+	require.Error(t, f.prepare(t, id, sha))
+	require.NoError(t, f.s.Stop(ctx, id))
+	require.NoError(t, f.s.Start(ctx, id))
+	f.host.exits["check-tree"] = []int{44}
+	b, err := f.s.Retry(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, WorkspaceReady, b.Workspace.State)
+	require.Equal(t, 2, f.host.calls["post-checkout"])
+	require.Equal(t, 2, f.host.calls["checkout"])
+}
+
+func TestRetryTreeProbeFailure(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	f.host.exits["activate"] = []int{1, 0}
+	require.Error(t, f.prepare(t, id, strings.Repeat("a", 40)))
+	f.host.exits["check-tree"] = []int{2, 0}
+	b, err := f.s.Retry(ctx, id)
+	require.Error(t, err)
+	require.Equal(t, "activate", b.Workspace.Phase)
+	require.Contains(t, b.Workspace.Error, "check-tree")
+	b, err = f.s.Retry(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, WorkspaceReady, b.Workspace.State)
+	require.Equal(t, 1, f.host.calls["post-checkout"])
+}
+
+func TestRetryBeforePendingTreeMigration(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	f.host.exits["verify"] = []int{1, 0}
+	require.Error(t, f.prepare(t, id, strings.Repeat("a", 40)))
+	_, err := f.db.sql.Exec("ALTER TABLE workspace DROP COLUMN pending_tree")
+	require.NoError(t, err)
+	f.reopen(t)
+	b, err := f.s.Retry(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, WorkspaceReady, b.Workspace.State)
+	require.Equal(t, 2, f.host.calls["checkout"])
 }

@@ -67,12 +67,12 @@ func (s *Service) reserveOperation(ctx context.Context, id, kind, owner string, 
 	return tx.Commit()
 }
 
-func (s *Service) claim(ctx context.Context, id, kind string) (func(), error) {
+func (s *Service) claim(ctx context.Context, id, kind string) (string, func(), error) {
 	owner := newToken()
 	if err := s.reserveOperation(ctx, id, kind, owner, nil); err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	return func() { s.releaseOperation(id, owner) }, nil
+	return owner, func() { s.releaseOperation(id, owner) }, nil
 }
 
 func (s *Service) releaseOperation(id, owner string) {

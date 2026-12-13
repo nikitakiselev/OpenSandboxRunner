@@ -19,11 +19,11 @@ func TestLostObserver(t *testing.T) {
 	p, err := f.s.Execution(ctx, id, e.ID, 0)
 	require.NoError(t, err)
 	require.Equal(t, ExecutionInterrupted, p.Execution.State)
-	_, err = f.s.claim(ctx, id, "receive")
+	_, _, err = f.s.claim(ctx, id, "receive")
 	require.ErrorIs(t, err, ErrBusy)
 	require.NoError(t, f.s.Stop(ctx, id))
 	require.NoError(t, f.s.Start(ctx, id))
-	release, err := f.s.claim(ctx, id, "receive")
+	_, release, err := f.s.claim(ctx, id, "receive")
 	require.NoError(t, err)
 	release()
 }
@@ -67,13 +67,13 @@ func TestLateResult(t *testing.T) {
 func TestClaim(t *testing.T) {
 	ctx, f := t.Context(), fixture(t)
 	id := f.running(t)
-	release, err := f.s.claim(ctx, id, "prepare")
+	_, release, err := f.s.claim(ctx, id, "prepare")
 	require.NoError(t, err)
 	release()
-	next, err := f.s.claim(ctx, id, "receive")
+	_, next, err := f.s.claim(ctx, id, "receive")
 	require.NoError(t, err)
 	release()
-	_, err = f.s.claim(ctx, id, "upload")
+	_, _, err = f.s.claim(ctx, id, "upload")
 	require.ErrorIs(t, err, ErrBusy)
 	next()
 	f.now = f.now.Add(24 * time.Hour)
@@ -88,7 +88,7 @@ func TestLaunchFailure(t *testing.T) {
 	e, err := f.s.Exec(ctx, id, Command{Command: "echo ok"})
 	require.NoError(t, err)
 	require.Equal(t, ExecutionFailed, e.State)
-	release, err := f.s.claim(ctx, id, "receive")
+	_, release, err := f.s.claim(ctx, id, "receive")
 	require.NoError(t, err)
 	release()
 }
@@ -106,14 +106,14 @@ func TestRecoverExec(t *testing.T) {
 		return fakeHandle{wait: func() (int, error) { <-ready; return 9, nil }}, nil
 	}
 	require.NoError(t, f.s.RecoverExec(ctx))
-	_, err := f.s.claim(ctx, id, "receive")
+	_, _, err := f.s.claim(ctx, id, "receive")
 	require.ErrorIs(t, err, ErrBusy)
 	close(ready)
 	require.Eventually(t, func() bool {
 		p, err := f.s.Execution(ctx, id, e.ID, 0)
 		return err == nil && p.Execution.ExitCode != nil && *p.Execution.ExitCode == 9
 	}, 3*time.Second, time.Millisecond)
-	release, err := f.s.claim(ctx, id, "receive")
+	_, release, err := f.s.claim(ctx, id, "receive")
 	require.NoError(t, err)
 	release()
 }
@@ -162,7 +162,7 @@ func TestUncertainLaunch(t *testing.T) {
 	e, err := f.s.Exec(ctx, id, Command{Command: "test"})
 	require.NoError(t, err)
 	require.Equal(t, ExecutionInterrupted, e.State)
-	_, err = f.s.claim(ctx, id, "receive")
+	_, _, err = f.s.claim(ctx, id, "receive")
 	require.ErrorIs(t, err, ErrBusy)
 }
 

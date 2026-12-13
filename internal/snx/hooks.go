@@ -15,13 +15,13 @@ func (s *Service) hook(ctx context.Context, id, name, sha, dir string) error {
 	if name == "post-init" {
 		state = WorkspaceInitializing
 	}
-	if err := s.phase(ctx, id, name, state, sha, nil); err != nil {
+	if err := s.phase(ctx, id, name, state, sha, "", nil); err != nil {
 		return err
 	}
 	const script = `hook=/etc/snx/hooks/$0
 if [ -x "$hook" ]; then exec "$hook"; fi`
 	if err := s.workspaceCommand(ctx, id, name, dir, sha, script); err != nil {
-		return s.phase(ctx, id, name, WorkspaceFailed, sha, err)
+		return s.phase(ctx, id, name, WorkspaceFailed, sha, "", err)
 	}
 	return nil
 }
@@ -84,7 +84,11 @@ func (s *Service) workspaceCommand(ctx context.Context, id, name, dir, sha, scri
 		// Wait still confirms the outcome even if the operation ID was lost.
 		slog.Error("record workspace process", "id", eid, "error", recordErr)
 	}
-	err = errors.Join(err, s.finishStep(id, owner, eid, state, code))
+	journalErr := s.finishStep(id, owner, eid, state, code)
+	if journalErr == nil && name == "check-tree" && code != nil && *code == 44 {
+		return errTreeGone
+	}
+	err = errors.Join(err, journalErr)
 	if err == nil {
 		return nil
 	}

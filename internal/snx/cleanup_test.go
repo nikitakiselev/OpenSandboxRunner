@@ -122,10 +122,10 @@ func TestRecoverPowerAndCommands(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, ExecutionInterrupted, p.Execution.State)
 	}
-	_, err = f.s.claim(ctx, running, "receive")
+	_, _, err = f.s.claim(ctx, running, "receive")
 	require.ErrorIs(t, err, ErrBusy)
 	require.NoError(t, f.s.Start(ctx, stopping))
-	release, err := f.s.claim(ctx, stopping, "receive")
+	_, release, err := f.s.claim(ctx, stopping, "receive")
 	require.NoError(t, err)
 	release()
 }
@@ -159,7 +159,7 @@ func TestRemoveResourceAccounting(t *testing.T) {
 func TestRemoveDrains(t *testing.T) {
 	ctx, f := t.Context(), fixture(t)
 	id := f.running(t)
-	release, err := f.s.claim(ctx, id, "receive")
+	_, release, err := f.s.claim(ctx, id, "receive")
 	require.NoError(t, err)
 	done := make(chan error, 1)
 	go func() { done <- f.s.Remove(ctx, id) }()
