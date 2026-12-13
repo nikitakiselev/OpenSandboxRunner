@@ -98,6 +98,9 @@ func (s *Service) reconcileOne(ctx context.Context, id string, startup bool) err
 	if err != nil {
 		return s.recordFailure(ctx, id, Failed, err)
 	}
+	if i.State == Stopped || b.State == Stopping || b.State == Stopped {
+		return s.pruneStopped(ctx, id)
+	}
 	return nil
 }
 
@@ -119,6 +122,9 @@ func (s *Service) recoverOwned(ctx context.Context, b Sandbox, actual SandboxSta
 	}
 	if b.State != Starting && b.State != Running && b.State != Failed {
 		return fmt.Errorf("unknown sandbox state %q", b.State)
+	}
+	if err := s.recoverWorkspace(ctx, id); err != nil {
+		return err
 	}
 	if err := s.recoverCommand(ctx, id); err != nil {
 		return err

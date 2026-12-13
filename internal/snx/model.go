@@ -102,12 +102,13 @@ type Limits struct {
 }
 
 type Workspace struct {
-	State        WorkspaceState `json:"state"`
-	RequestedSHA string         `json:"requested_sha"`
-	ActiveSHA    string         `json:"active_sha"`
-	Phase        string         `json:"phase"`
-	UpdatedAt    time.Time      `json:"updated_at"`
-	Error        string         `json:"error,omitempty"`
+	Hooks        map[string]string `json:"hooks"`
+	State        WorkspaceState    `json:"state"`
+	RequestedSHA string            `json:"requested_sha"`
+	ActiveSHA    string            `json:"active_sha"`
+	Phase        string            `json:"phase"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+	Error        string            `json:"error,omitempty"`
 }
 
 type Sandbox struct {

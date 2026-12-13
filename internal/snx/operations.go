@@ -72,11 +72,13 @@ func (s *Service) claim(ctx context.Context, id, kind string) (func(), error) {
 	if err := s.reserveOperation(ctx, id, kind, owner, nil); err != nil {
 		return nil, err
 	}
-	return func() {
-		if _, err := s.db.sql.Exec("DELETE FROM operations WHERE id=? AND owner=?", id, owner); err != nil {
-			slog.Error("release operation", "sandbox", id, "error", err)
-		}
-	}, nil
+	return func() { s.releaseOperation(id, owner) }, nil
+}
+
+func (s *Service) releaseOperation(id, owner string) {
+	if _, err := s.db.sql.Exec("DELETE FROM operations WHERE id=? AND owner=? AND phase!='workspace-run'", id, owner); err != nil {
+		slog.Error("release operation", "sandbox", id, "error", err)
+	}
 }
 
 // Stopping already excludes new claims. Let a previously admitted launch
@@ -122,6 +124,9 @@ func (s *Service) markInterrupted(ctx context.Context, id string) error {
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, "UPDATE executions SET state=?,finished_at=?,truncated=1 WHERE sandbox_id=? AND state=?", ExecutionInterrupted, s.now().UTC().Format(time.RFC3339Nano), id, ExecutionRunning)
 	if err != nil {
+		return err
+	}
+	if err = s.interruptWorkspace(ctx, tx, id, true); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "DELETE FROM operations WHERE id=? AND phase='exec'", id)

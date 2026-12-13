@@ -27,6 +27,7 @@ type Handle interface {
 type Host interface {
 	Run(context.Context, string, Process) (Handle, error)
 	Observe(context.Context, string, string) (Handle, error)
+	PruneTrees(context.Context, string) error
 	Inventory(context.Context) (Info, []Image, error)
 	// Provision starts the new instance and initializes its empty workspace.
 	Provision(context.Context, Sandbox) error

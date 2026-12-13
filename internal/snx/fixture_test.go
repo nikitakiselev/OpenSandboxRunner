@@ -30,11 +30,11 @@ func fixture(t *testing.T) *testFixture {
 	f := &testFixture{path: path, db: db, now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
 	db.now = func() time.Time { return f.now }
 	f.host = &fakeHost{t: t, db: db, lost: make(chan struct{}),
-		instances: map[string]Instance{},
-		occupied:  map[string]bool{},
-		proxies:   map[string]map[string]Port{},
-		images:    []Image{{Aliases: []string{"ubuntu-base"}, Fingerprint: strings.Repeat("a", 64)}},
-		info:      Info{CPU: 8, Capacity: Capacity{64 * gib, 64 * gib, 512 * gib, 512 * gib, 512 * gib, 4 * gib, 30 * gib}},
+		instances: map[string]Instance{}, exits: map[string][]int{}, calls: map[string]int{},
+		occupied: map[string]bool{},
+		proxies:  map[string]map[string]Port{},
+		images:   []Image{{Aliases: []string{"ubuntu-base"}, Fingerprint: strings.Repeat("a", 64)}},
+		info:     Info{CPU: 8, Capacity: Capacity{64 * gib, 64 * gib, 512 * gib, 512 * gib, 512 * gib, 4 * gib, 30 * gib}},
 	}
 	cfg := DefaultConfig()
 	cfg.Listen = "192.168.88.68:8080"
@@ -43,6 +43,9 @@ func fixture(t *testing.T) *testFixture {
 }
 
 type fakeHost struct {
+	exits                         map[string][]int
+	calls                         map[string]int
+	pruneErr                      error
 	t                             *testing.T
 	db                            *Store
 	lost                          chan struct{}
@@ -92,6 +95,16 @@ func (h *fakeHost) Power(ctx context.Context, b Sandbox, on bool) error {
 	}
 	h.instances[id] = i
 	return nil
+}
+
+func (h *fakeHost) PruneTrees(ctx context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.instances[id].State != Stopped {
+		return errors.New("instance still running")
+	}
+	h.calls["prune"]++
+	return h.pruneErr
 }
 
 func (h *fakeHost) Probe(context.Context, string) error { return h.probeErr }
@@ -166,6 +179,17 @@ func (h fakeHandle) Wait() (int, error) { return h.wait() }
 func (h *fakeHost) Run(ctx context.Context, id string, p Process) (Handle, error) {
 	if h.run != nil {
 		return h.run(ctx, p)
+	}
+	if len(p.Argv) >= 4 && p.Argv[1] == "-ec" {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		name := p.Argv[3]
+		h.calls[name]++
+		code := 0
+		if exits := h.exits[name]; len(exits) > 0 {
+			code, h.exits[name] = exits[0], exits[1:]
+		}
+		return fakeHandle{wait: func() (int, error) { return code, nil }}, nil
 	}
 	return fakeHandle{wait: func() (int, error) {
 		select {

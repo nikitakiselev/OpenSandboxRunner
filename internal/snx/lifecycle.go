@@ -106,7 +106,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Sandbox, error) {
 	info.Capacity.KeepRAM = s.cfg.KeepRAM
 	info.Capacity.KeepDisk = s.cfg.KeepDisk
 	unlock := s.lockPorts(id)
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	err = s.db.reserve(ctx, Reservation{ID: id, Name: b.Name, CPU: b.CPU, RAM: ram, Disk: disk}, info.Capacity, &b)
 	if err != nil {
 		return Sandbox{}, err
@@ -123,13 +127,26 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Sandbox, error) {
 		}
 		_, err = s.publish(ctx, id, request)
 	}
+	owner := newToken()
 	if err == nil {
-		err = s.transition(ctx, id, Creating, Running, "")
+		err = s.admitBootstrap(ctx, id, owner)
 	}
 	if err != nil {
 		return Sandbox{}, s.rollbackCreate(ctx, id, hostError(id, err))
 	}
-	return s.Inspect(ctx, id)
+	// Never keep a port lock across an image hook. Stop and removal must
+	// remain available while the new instance is being initialized.
+	unlock()
+	unlock = nil
+	defer s.releaseOperation(id, owner)
+	ctx = context.WithValue(ctx, workspaceOwner{}, owner)
+	err = s.bootstrap(ctx, id)
+	result, readErr := s.Inspect(ctx, id)
+	if result.Workspace.State == WorkspaceFailed {
+		// A diagnostic sandbox is a successful allocation, with Retry available.
+		return result, readErr
+	}
+	return result, errors.Join(err, readErr)
 }
 
 func (s *Service) rollbackCreate(ctx context.Context, id string, cause error) error {
@@ -184,7 +201,10 @@ func (s *Service) Stop(ctx context.Context, id string) error {
 	if err = s.stopPorts(ctx, id); err != nil {
 		return errors.Join(err, s.transition(ctx, id, Stopping, Failed, err.Error()))
 	}
-	return s.db.Stopped(id)
+	if err = s.db.Stopped(id); err != nil {
+		return err
+	}
+	return s.pruneStopped(ctx, id)
 }
 
 func (s *Service) Start(ctx context.Context, id string) error {
@@ -249,15 +269,17 @@ func (s *Service) rollbackStart(ctx context.Context, b Sandbox, cause error) err
 }
 
 const sandboxSelect = `SELECT s.id,s.name,s.fingerprint,s.config,s.state,s.created_at,s.expires_at,s.error,
- w.state,w.requested_sha,w.active_sha,w.phase,w.updated_at,w.error
+ w.state,w.requested_sha,w.active_sha,w.phase,w.updated_at,w.error,
+ (SELECT json_group_object(command,id) FROM executions WHERE rowid IN
+ (SELECT max(rowid) FROM executions WHERE sandbox_id=s.id AND id LIKE 'hook-%' GROUP BY command))
  FROM sandboxes s JOIN workspace w ON s.id=w.id`
 
 func (s *Service) scanSandbox(row interface{ Scan(...any) error }) (Sandbox, error) {
 	var b Sandbox
-	var created, updated, raw string
+	var created, updated, raw, hooks string
 	var expires *string
 	w := &b.Workspace
-	err := row.Scan(&b.ID, &b.Name, &b.Fingerprint, &raw, &b.State, &created, &expires, &b.Error, &w.State, &w.RequestedSHA, &w.ActiveSHA, &w.Phase, &updated, &w.Error)
+	err := row.Scan(&b.ID, &b.Name, &b.Fingerprint, &raw, &b.State, &created, &expires, &b.Error, &w.State, &w.RequestedSHA, &w.ActiveSHA, &w.Phase, &updated, &w.Error, &hooks)
 	if err != nil {
 		return Sandbox{}, err
 	}
@@ -279,7 +301,12 @@ func (s *Service) scanSandbox(row interface{ Scan(...any) error }) (Sandbox, err
 		}
 		b.ExpiresAt = &t
 	}
-	b.GitURL = "http://" + s.cfg.Listen + "/git/" + b.ID + ".git"
+	if err = json.Unmarshal([]byte(hooks), &w.Hooks); err != nil {
+		return Sandbox{}, err
+	}
+	if b.State != Creating && w.Phase != "bootstrap" && w.Phase != "post-create" {
+		b.GitURL = "http://" + s.cfg.Listen + "/git/" + b.ID + ".git"
+	}
 	return b, nil
 }
 
