@@ -1,15 +1,66 @@
 name: Test
-on: [push, pull_request]
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  push:
+    branches: [main]
+
 permissions:
   contents: read
 
 jobs:
-  test:
+  classify:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+      lint: ${{ steps.changes.outputs.lint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changes and check commit messages
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: bash .github/scripts/check-changes.sh
+
+  linux:
+    needs: classify
+    if: needs.classify.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: Validate GitHub Actions workflows
+        if: needs.classify.outputs.lint == 'true'
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - run: go test ./internal/snx -run '^TestContractParity$' -count=1
       - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build -mod=readonly -o "$RUNNER_TEMP/snx" ./cmd/snx
+
+  test:
+    needs: [classify, linux]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check results
+        env:
+          CLASSIFICATION: ${{ needs.classify.result }}
+          BUILD: ${{ needs.classify.outputs.build }}
+          LINUX: ${{ needs.linux.result }}
+        run: |
+          case "$CLASSIFICATION:$BUILD:$LINUX" in
+            success:true:success|success:false:skipped) exit 0 ;;
+          esac
+          printf 'Unexpected CI results: classify=%s build=%s linux=%s\n' \
+            "$CLASSIFICATION" "$BUILD" "$LINUX" >&2
+          exit 1
