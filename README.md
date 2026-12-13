@@ -16,7 +16,7 @@ commands, publish ports, and transfer files. Push commits to a sandbox with Git.
 
 ## Install
 
-On Ubuntu 24.04 (amd64 or arm64) with Bash, `curl`, systemd, and loop devices,
+On Ubuntu 24.04 (amd64) with Bash, `curl`, systemd, and loop devices,
 run this as root or as a user with passwordless `sudo`.
 
 ```bash
@@ -28,10 +28,10 @@ Use the printed MCP URL to [configure your client](#configure-mcp). See the
 
 ## Update
 
-Rerunning the installer after a completed install starts the existing service
-and prints its URLs. To install a newer release, first copy out any sandbox
-files you need. Then [uninstall](#uninstall) and
-[install again](#install).
+Run the [same install command](#install). It compares `snx version` with the
+latest release, downloads the binary when the versions differ, and restarts
+`snx` after an update. It rebuilds the `ubuntu-base` Incus image when the recipe
+changes or the image is missing. Existing sandboxes keep their images and data.
 
 ## Uninstall
 
@@ -91,7 +91,7 @@ it, and remove it when finished.
 
 ## Releases
 
-Download Linux amd64 and arm64 binaries and SHA-256 checksums from
+Download the Linux amd64 binary and its SHA-256 checksum from
 [GitHub Releases](https://github.com/nikitakiselev/OpenSandboxRunner/releases).
 
 Release Please prepares a PR with the next version and `CHANGELOG.md`. Use
@@ -102,7 +102,7 @@ footer bumps the major version. Use `docs:` for documentation-only changes.
 Enable **Allow GitHub Actions to create and approve pull requests** in the
 repository's Actions settings. Approve the workflow runs on the bot PR, review
 the changelog, and merge when ready. The Release workflow builds from the tag
-and publishes the draft once the binaries and checksums are verified.
+and publishes the draft after verifying the binary and checksum.
 
 If publication fails, re-run the failed jobs. To rebuild an existing draft,
 open **Actions → Release → Run workflow**, select `main`, and enter its tag.

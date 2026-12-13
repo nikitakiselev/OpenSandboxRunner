@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -25,6 +26,8 @@ const (
 	shutdownWait = 30 * time.Second
 )
 
+var version = "dev"
+
 func main() {
 	if filepath.Base(os.Args[0]) == "snx-file" {
 		err := snx.FileMain(os.Args[1:], os.Stdin, os.Stdout)
@@ -42,8 +45,12 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if slices.Equal(args, []string{"version"}) {
+		_, err := fmt.Fprintln(os.Stdout, version)
+		return err
+	}
 	if !slices.Equal(args, []string{"daemon"}) {
-		return errors.New("usage: snx daemon")
+		return errors.New("usage: snx <daemon|version>")
 	}
 	cfg, err := snx.LoadConfig(configPath)
 	if err != nil {

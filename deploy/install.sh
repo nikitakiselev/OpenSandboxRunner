@@ -40,9 +40,12 @@ image=/var/lib/snxpool.ext4
 
 report() {
     local address
-    address=$(jq -er .listen /etc/snx/snx.json)
-    curl --noproxy '*' --retry 12 --retry-connrefused --retry-delay 1 --max-time 5 \
-        -fsS "http://$address/api/v1/info" >/dev/null
+    address=$(jq -er .listen /etc/snx/snx.json) || return
+    if ! curl --noproxy '*' --retry 12 --retry-connrefused --retry-delay 1 --max-time 5 \
+        -fs "http://$address/api/v1/info" >/dev/null; then
+        printf 'OpenSandboxRunner: snx did not become ready at http://%s.\n' "$address" >&2
+        return 1
+    fi
     printf 'MCP: http://%s/mcp\nOpenAPI: http://%s/openapi.json\n' "$address" "$address"
     if [[ -s $plan/client ]]; then
         printf 'LAN access: %s\n' "$(<"$plan/client")"
@@ -55,11 +58,119 @@ incus() {
     INCUS_PROJECT=default command incus --force-local "$@"
 }
 
-if [[ -f $plan/complete ]]; then
-    systemctl start snx.service
-    report
-    exit
-fi
+reject_existing() {
+    local resource=$1
+    shift
+    if "$@" >/dev/null 2>&1; then fail "$resource already exists."; fi
+}
+
+write_atomic() {
+    local mode=$1 source=$2 target=$3 temp
+    temp=$(mktemp "$target.XXXXXX") || return
+    if ! install -m "$mode" "$source" "$temp" || ! mv -fT -- "$temp" "$target"; then
+        rm -f -- "$temp"
+        return 1
+    fi
+}
+
+prepare_base_image() {
+    local config=$1 source=images:ubuntu/24.04 alias_path=/1.0/images/aliases/ubuntu-base
+    local current fingerprint recipe candidate metadata disk alias_update
+    cat > "$work/base-provision.sh" <<'GUEST'
+export DEBIAN_FRONTEND=noninteractive
+for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+    if test -f "$source"; then sed -i 's|http://|https://|g' "$source"; fi
+done
+apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
+apt-get -y --no-install-recommends install ca-certificates curl git python3 util-linux
+test -x "$(git --exec-path)/git-http-backend"
+install -d /etc/snx/hooks
+apt-get clean
+truncate -s0 /etc/machine-id
+GUEST
+    recipe=$( { printf '%s\n' "$source"; cat "$work/base-provision.sh"; } | sha256sum)
+    recipe=${recipe%% *}
+    current=$(incus query "$alias_path" 2>/dev/null || true)
+    if [[ -n $current ]]; then
+        fingerprint=$(jq -er .target <<< "$current")
+        if [[ -f $plan/base-recipe ]]; then
+            if [[ $(<"$plan/base-recipe") == "$recipe $fingerprint" ]]; then return; fi
+        elif $installed && [[ $installed_tag == v0.1.0 &&
+            $recipe == ea1314c6f7bca8766074f23fdf8f105bed8fcd8e1a546faf8b8b1308ee001204 ]]; then
+            # v0.1.0 used this recipe and did not record its hash.
+            printf '%s %s\n' "$recipe" "$fingerprint" > "$work/base-recipe"
+            write_atomic 644 "$work/base-recipe" "$plan/base-recipe"
+            return
+        fi
+    fi
+
+    printf 'Preparing the base image...\n'
+    candidate="snx-base-${recipe:0:16}"
+    if ! metadata=$(incus query "/1.0/images/aliases/$candidate" 2>/dev/null); then
+        disk=$(jq -er '.defaults.disk | strings | select(length > 0)' "$config")
+        if incus info snx-build >/dev/null 2>&1; then incus delete --force snx-build; fi
+        if ! incus image info snx-source >/dev/null 2>&1; then
+            incus image copy "$source" local: --alias snx-source
+        fi
+        incus init snx-source snx-build --profile snx --storage snxpool --network snxbr0 \
+            -c security.nesting=true -c security.privileged=false -c security.guestapi=false \
+            -c boot.autostart=false -c limits.memory.enforce=hard -c limits.memory.swap=false </dev/null
+        incus config device set snx-build root size="$disk"
+        incus config device set snx-build eth0 security.port_isolation=true name=eth0
+        incus start snx-build
+        incus exec snx-build -- bash -se < "$work/base-provision.sh"
+        incus stop snx-build
+        incus publish snx-build --alias "$candidate"
+        metadata=$(incus query "/1.0/images/aliases/$candidate")
+    fi
+    fingerprint=$(jq -er .target <<< "$metadata")
+    if [[ -n $current ]]; then
+        alias_update=$(jq -c --arg target "$fingerprint" '{description, target: $target}' <<< "$current")
+        incus query -X PUT -d "$alias_update" "$alias_path"
+        incus image alias delete "$candidate"
+    else
+        incus image alias rename "$candidate" ubuntu-base
+    fi
+    if incus info snx-build >/dev/null 2>&1; then incus delete snx-build; fi
+    if incus image info snx-source >/dev/null 2>&1; then incus image delete snx-source; fi
+    printf '%s %s\n' "$recipe" "$fingerprint" > "$work/base-recipe"
+    write_atomic 644 "$work/base-recipe" "$plan/base-recipe"
+}
+
+update_runner() {
+    local binary=/usr/local/bin/snx unit=/etc/systemd/system/snx.service
+    if [[ -f $binary ]]; then cp -p -- "$binary" "$work/previous-snx"; fi
+    if [[ -f $unit ]]; then cp -p -- "$unit" "$work/previous-unit"; fi
+    printf '%s\n' "$tag" > "$work/release-tag"
+    printf 'Updating OpenSandboxRunner to %s...\n' "$tag"
+    if write_atomic 755 "$work/snx" "$binary" &&
+        write_atomic 644 deploy/snx.service "$unit" &&
+        systemctl daemon-reload && systemctl restart snx.service && report &&
+        write_atomic 644 "$work/release-tag" "$plan/release-tag"; then
+        return
+    fi
+
+    printf 'OpenSandboxRunner: restoring the previous service after update failure.\n' >&2
+    if [[ -f $work/previous-snx ]]; then
+        write_atomic 755 "$work/previous-snx" "$binary"
+    else
+        rm -f -- "$binary"
+    fi
+    if [[ -f $work/previous-unit ]]; then
+        write_atomic 644 "$work/previous-unit" "$unit"
+    else
+        rm -f -- "$unit"
+    fi
+    systemctl daemon-reload
+    if [[ -f $binary && -f $unit ]]; then systemctl restart snx.service; fi
+    fail "Update to $tag failed."
+}
+
+installed=false
+if [[ -f $plan/complete ]]; then installed=true; fi
+arch=$(dpkg --print-architecture)
+[[ $arch == amd64 ]] || fail "No OpenSandboxRunner binary for Linux $arch. Use amd64."
+asset=snx-linux-amd64
 
 work=$(mktemp -d)
 stage=
@@ -73,7 +184,7 @@ trap cleanup EXIT
 trap 'printf "OpenSandboxRunner installation failed at line %s.\n" "$LINENO" >&2' ERR
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l GIT_TERMINAL_PROMPT=0
 
-if ! mountpoint -q /srv/snxpool; then
+if ! $installed && ! mountpoint -q /srv/snxpool; then
     truncate -s 1M "$work/loop-check"
     if ! probe_loop=$(losetup --find --show "$work/loop-check" 2>/dev/null); then
         if command -v modprobe >/dev/null; then modprobe loop 2>/dev/null || true; fi
@@ -96,14 +207,10 @@ if [[ ! -d $plan ]]; then
     fi
 fi
 
-arch=$(dpkg --print-architecture)
-case "$arch" in
-    amd64|arm64) asset="snx-linux-$arch" ;;
-    *) fail "No OpenSandboxRunner binary for Linux $arch. Use amd64 or arm64." ;;
-esac
-
-if [[ -f $plan/release-tag ]]; then
-    tag=$(<"$plan/release-tag")
+installed_tag=
+if [[ -f $plan/release-tag ]]; then installed_tag=$(<"$plan/release-tag"); fi
+if ! $installed && [[ -n $installed_tag ]]; then
+    tag=$installed_tag
 else
     release_url=$(download --head --output /dev/null --write-out '%{url_effective}' \
         "$repository/releases/latest") || fail 'Could not find a published GitHub release.'
@@ -111,13 +218,33 @@ else
     tag=${release_url#"$repository/releases/tag/"}
 fi
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Expected a stable GitHub release tag.'
-release_assets="$repository/releases/download/$tag"
-printf 'Downloading OpenSandboxRunner %s for Linux %s...\n' "$tag" "$arch"
-download --output "$work/SHA256SUMS" "$release_assets/SHA256SUMS" || fail "Could not download checksums for $tag."
-checksum=$(awk -v asset="$asset" 'NF == 2 && $2 == asset { print $1 }' "$work/SHA256SUMS")
-[[ $checksum =~ ^[[:xdigit:]]{64}$ ]] || fail "Expected one SHA-256 checksum for $asset in $tag."
-download --output "$work/snx" "$release_assets/$asset" || fail "Could not download $asset for $tag."
-printf '%s  %s\n' "$checksum" "$work/snx" | sha256sum --check --status || fail "SHA-256 mismatch for $asset in $tag."
+current_version=
+if $installed && [[ -x /usr/local/bin/snx ]]; then
+    if ! current_version=$(/usr/local/bin/snx version 2>/dev/null) && [[ $installed_tag == v0.1.0 ]]; then
+        current_version=$installed_tag
+    fi
+fi
+
+if [[ $current_version == "$tag" && $installed_tag == "$tag" && -f /etc/systemd/system/snx.service ]]; then
+    printf 'OpenSandboxRunner %s is already installed.\n' "$tag"
+    systemctl start incus.service
+    prepare_base_image /etc/snx/snx.json
+    systemctl start snx.service
+    report
+    exit
+fi
+
+if [[ $current_version == "$tag" ]]; then
+    cp -- /usr/local/bin/snx "$work/snx"
+else
+    release_assets="$repository/releases/download/$tag"
+    printf 'Downloading OpenSandboxRunner %s for Linux %s...\n' "$tag" "$arch"
+    download --output "$work/SHA256SUMS" "$release_assets/SHA256SUMS" || fail "Could not download checksums for $tag."
+    checksum=$(awk -v asset="$asset" 'NF == 2 && $2 == asset { print $1 }' "$work/SHA256SUMS")
+    [[ $checksum =~ ^[[:xdigit:]]{64}$ ]] || fail "Expected one SHA-256 checksum for $asset in $tag."
+    download --output "$work/snx" "$release_assets/$asset" || fail "Could not download $asset for $tag."
+    printf '%s  %s\n' "$checksum" "$work/snx" | sha256sum --check --status || fail "SHA-256 mismatch for $asset in $tag."
+fi
 
 if [[ -z ${BASH_SOURCE[0]:-} || -n $source_archive ]]; then
     # Use the release's service and configuration files for streamed installs.
@@ -131,6 +258,13 @@ else
 fi
 [[ -f deploy/snx.service && -f deploy/snx.json ]] || fail 'The source files are missing the runner service or configuration.'
 
+if $installed; then
+    systemctl start incus.service
+    prepare_base_image /etc/snx/snx.json
+    update_runner
+    exit
+fi
+
 printf 'Installing dependencies...\n'
 packages=(incus dnsmasq-base nftables iptables iproute2 e2fsprogs jq git curl ca-certificates python3)
 apt-get update
@@ -138,12 +272,14 @@ apt-get -y --no-install-recommends -o Dpkg::Options::=--force-confold install "$
 systemctl start incus.service
 
 if [[ ! -d $plan ]]; then
-    if nft list table inet snx >/dev/null 2>&1 || ip link show snxbr0 >/dev/null 2>&1 ||
-        incus storage show snxpool >/dev/null 2>&1 || incus profile show snx >/dev/null 2>&1 ||
-        incus network show snxbr0 >/dev/null 2>&1 || incus info snx-build >/dev/null 2>&1 ||
-        incus image info snx-source >/dev/null 2>&1 || incus image info ubuntu-base >/dev/null 2>&1; then
-        fail 'An Incus resource or firewall table required by the installer already exists.'
-    fi
+    reject_existing 'Firewall table inet snx' nft list table inet snx
+    reject_existing 'Network interface snxbr0' ip link show snxbr0
+    reject_existing 'Incus pool snxpool' incus storage show snxpool
+    reject_existing 'Incus profile snx' incus profile show snx
+    reject_existing 'Incus network snxbr0' incus network show snxbr0
+    reject_existing 'Incus instance snx-build' incus info snx-build
+    reject_existing 'Incus image snx-source' incus image info snx-source
+    reject_existing 'Incus image ubuntu-base' incus image info ubuntu-base
     install -d -m 755 /etc/snx
     stage=$(mktemp -d /etc/snx/.install.XXXXXX)
     python3 - "$stage" <<'PY'
@@ -330,43 +466,7 @@ if ! incus network show snxbr0 >/dev/null 2>&1; then
     incus network create snxbr0 ipv4.address="$(<"$plan/bridge-address")" ipv4.nat=true ipv6.address=none
 fi
 
-printf 'Preparing the base image...\n'
-if ! incus image info ubuntu-base >/dev/null 2>&1; then
-    if ! incus image info snx-source >/dev/null 2>&1; then
-        incus image copy images:ubuntu/24.04 local: --alias snx-source
-    fi
-    if ! incus info snx-build >/dev/null 2>&1; then
-        incus init snx-source snx-build --profile snx --storage snxpool --network snxbr0 \
-            -c security.nesting=true -c security.privileged=false -c security.guestapi=false \
-            -c boot.autostart=false -c limits.memory.enforce=hard -c limits.memory.swap=false </dev/null
-    fi
-    state=$(incus query /1.0/instances/snx-build/state | jq -er .status)
-    if [[ $state != Running ]]; then
-        incus config device set snx-build root size="$(jq -er .defaults.disk "$work/snx.json")"
-        incus config device set snx-build eth0 security.port_isolation=true name=eth0
-        incus start snx-build
-    fi
-    incus exec snx-build -- bash -se <<'GUEST'
-export DEBIAN_FRONTEND=noninteractive
-for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
-    if test -f "$source"; then sed -i 's|http://|https://|g' "$source"; fi
-done
-apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
-apt-get -y --no-install-recommends install ca-certificates curl git python3 util-linux
-test -x "$(git --exec-path)/git-http-backend"
-install -d /etc/snx/hooks
-apt-get clean
-truncate -s0 /etc/machine-id
-GUEST
-    incus stop snx-build
-    incus publish snx-build --alias ubuntu-base
-fi
-if incus info snx-build >/dev/null 2>&1; then
-    incus delete snx-build
-fi
-if incus image info snx-source >/dev/null 2>&1; then
-    incus image delete snx-source
-fi
+prepare_base_image "$work/snx.json"
 
 printf 'Starting snx...\n'
 if ! getent passwd snx >/dev/null; then

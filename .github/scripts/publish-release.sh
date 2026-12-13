@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$1"
-assets=(snx-linux-amd64 snx-linux-arm64 SHA256SUMS)
+assets=(snx-linux-amd64 SHA256SUMS)
 sha256sum -c SHA256SUMS
 
 release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
