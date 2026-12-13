@@ -22,12 +22,21 @@ import (
 // or pick up the developer's credential helpers or repository configuration.
 func gitFixture(t *testing.T) (*Service, string, string) {
 	t.Helper()
+	return gitFixtureWithHeadFailure(t, false)
+}
+
+func gitFixtureWithHeadFailure(t *testing.T, failHead bool) (*Service, string, string) {
+	t.Helper()
 	f := fixture(t)
 	root, repo := t.TempDir(), t.TempDir()
 	require.NoError(t, os.MkdirAll(root+"/var/lib/snx/trees/empty", 0755))
 	require.NoError(t, os.Symlink(root+"/var/lib/snx/trees/empty", root+"/workspace"))
 	replace := strings.NewReplacer("/var/lib/snx", root+"/var/lib/snx", "/.snx-", root+"/.snx-", "/workspace", root+"/workspace")
 	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		if len(p.Argv) >= 4 && p.Argv[3] == "head" && failHead {
+			failHead = false
+			return nil, errors.New("temporary exec failure")
+		}
 		if len(p.Argv) >= 4 && strings.HasPrefix(p.Argv[3], "post-") {
 			return fakeHandle{wait: func() (int, error) { return 0, nil }}, nil
 		}
@@ -186,17 +195,20 @@ func TestGitRoutes(t *testing.T) {
 }
 
 func TestRecoverReceive(t *testing.T) {
-	for _, stage := range []string{"receive", "queued", "start"} {
+	for _, stage := range []string{"receive", "queued", "workspace", "start"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx, f := t.Context(), fixture(t)
 			id := f.running(t)
 			a := strings.Repeat("a", 40)
 			f.host.refs[id] = a
-			_, _, err := f.s.claim(ctx, id, "receive")
+			owner, _, err := f.s.claim(ctx, id, "receive")
 			require.NoError(t, err)
-			if stage == "queued" {
+			if stage == "queued" || stage == "workspace" {
 				_, err = f.db.sql.Exec("UPDATE workspace SET phase='checkout',requested_sha=?,state='preparing' WHERE id=?", a, id)
 				require.NoError(t, err)
+			}
+			if stage == "workspace" {
+				require.NoError(t, f.s.beginPrepare(ctx, id, owner))
 			}
 			if stage == "start" {
 				require.NoError(t, f.s.Stop(ctx, id))
@@ -329,4 +341,30 @@ func TestStartChecksRefBeforeAdmission(t *testing.T) {
 	require.Equal(t, Stopped, b.State)
 	f.host.run = nil
 	require.NoError(t, f.s.Start(ctx, id))
+}
+
+func TestGitRetryReceive(t *testing.T) {
+	for _, stage := range []string{"head", "journal"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			s, url, repo := gitFixtureWithHeadFailure(t, stage == "head")
+			id := strings.TrimSuffix(path.Base(url), ".git")
+			sha, err := clientGit(t, repo, "rev-parse", "HEAD")
+			require.NoError(t, err)
+			if stage == "journal" {
+				_, err = s.db.sql.Exec(`CREATE TRIGGER reject_sha BEFORE UPDATE OF requested_sha ON workspace
+    BEGIN SELECT RAISE(FAIL,'temporary journal failure'); END`)
+				require.NoError(t, err)
+			}
+			_, err = clientGit(t, repo, "push", url, "HEAD:refs/heads/main")
+			require.NoError(t, err)
+			if stage == "journal" {
+				_, _, err = s.claim(ctx, id, "exec")
+				require.ErrorIs(t, err, ErrBusy)
+				_, err = s.db.sql.Exec("DROP TRIGGER reject_sha")
+				require.NoError(t, err)
+			}
+			waitReady(t, s, id, sha)
+		})
+	}
 }

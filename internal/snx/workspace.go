@@ -244,9 +244,12 @@ func (s *Service) interruptWorkspace(ctx context.Context, tx *sql.Tx, id string,
  WHERE sandbox_id=? AND state='running' AND (id LIKE 'hook-%' OR id LIKE 'ws-%')`, now, id); err != nil {
 		return err
 	}
+	// beginPrepare owns "workspace" before checkout starts. It is safe to
+	// recreate that tree. Only workspace-run may still have a live process.
 	if _, err := tx.ExecContext(ctx, `UPDATE workspace SET state='failed',updated_at=?,error=phase||' interrupted; explicit retry required'
  WHERE id=? AND state IN ('preparing','initializing') AND (phase IN ('post-init','post-create','post-checkout')
- OR EXISTS(SELECT 1 FROM operations WHERE id=? AND phase IN ('workspace','workspace-run')))`, now, id, id); err != nil {
+ OR EXISTS(SELECT 1 FROM operations o WHERE o.id=? AND
+ (o.phase='workspace-run' OR (o.phase='workspace' AND workspace.phase!='checkout'))))`, now, id, id); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase IN ('workspace','prepare','receive') OR (phase='workspace-run' AND ?))`, id, stopped)
@@ -288,15 +291,10 @@ func (s *Service) recoverDelivery(ctx context.Context, id string) error {
 // worker; releasing and reacquiring would let commands observe a stale tree.
 func (s *Service) deliver(id, owner string, release func(), recovering bool) error {
 	ctx := context.WithValue(s.daemon, workspaceOwner{}, owner)
-	b, err := s.Inspect(ctx, id)
-	var work func() error
-	if err == nil && b.GitURL != "" {
-		work, err = s.pendingDelivery(ctx, id, owner, b.Workspace, recovering)
-	}
-	if err == nil && recovering && b.State == Starting {
-		err = s.transition(ctx, id, Starting, Running, "")
-	}
-	if err != nil || work == nil {
+	work, err := s.planDelivery(ctx, id, owner, recovering)
+	if err != nil && !recovering {
+		work = func() error { return s.retryReceive(ctx, id, owner, err) }
+	} else if err != nil || work == nil {
 		release()
 		return err
 	}
@@ -307,6 +305,49 @@ func (s *Service) deliver(id, owner string, release func(), recovering bool) err
 		}
 	}()
 	return nil
+}
+
+// A POST can commit main even when the subsequent exec or SQLite write
+// fails. Keep the claim while re-reading the ref. Never retry a hook here.
+func (s *Service) retryReceive(ctx context.Context, id, owner string, cause error) error {
+	for delay := 100 * time.Millisecond; ; delay = min(delay*2, 5*time.Second) {
+		slog.Warn("retry Git reconciliation", "id", id, "error", cause)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		var owned bool
+		cause = s.db.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM operations o JOIN sandboxes s ON o.id=s.id
+     WHERE o.id=? AND o.owner=? AND o.phase='receive' AND s.state='running')`, id, owner).Scan(&owned)
+		if cause != nil {
+			continue
+		}
+		if !owned {
+			return nil
+		}
+		work, err := s.planDelivery(ctx, id, owner, false)
+		if err != nil {
+			cause = err
+			continue
+		}
+		if work != nil {
+			return work()
+		}
+		return nil
+	}
+}
+
+func (s *Service) planDelivery(ctx context.Context, id, owner string, recovering bool) (func() error, error) {
+	b, err := s.Inspect(ctx, id)
+	var work func() error
+	if err == nil && b.GitURL != "" {
+		work, err = s.pendingDelivery(ctx, id, owner, b.Workspace, recovering)
+	}
+	if err == nil && recovering && b.State == Starting {
+		err = s.transition(ctx, id, Starting, Running, "")
+	}
+	return work, err
 }
 
 func (s *Service) pendingDelivery(ctx context.Context, id, owner string, w Workspace, recovering bool) (func() error, error) {
@@ -334,7 +375,7 @@ fi`)
 	}
 	// A crash after journaling checkout but before launching the worker
 	// leaves the same ref queued. Never automatically retry a failed hook.
-	queued := recovering && w.State == WorkspacePreparing && w.Phase == "checkout"
+	queued := w.State == WorkspacePreparing && w.Phase == "checkout"
 	if sha == "" || (sha == w.RequestedSHA && !queued) {
 		return nil, nil
 	}
