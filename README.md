@@ -1,3 +1,5 @@
+![OpenSandboxRunner cover](docs/public/cover.webp)
+
 # OpenSandboxRunner
 
 OpenSandboxRunner runs disposable Linux sandboxes. Use MCP or HTTP to run
