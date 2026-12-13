@@ -1,7 +1,8 @@
 # Server access and recovery
 
-The [installer](../README.md#install) compiles `snx` and builds the base sandbox
-image on the server. It prints the MCP and OpenAPI URLs once the runner is
+The [installer](../README.md#install) downloads `snx` from the latest published
+GitHub release and checks its SHA-256 checksum. It builds the base sandbox
+image on the server and prints the MCP and OpenAPI URLs when the runner is
 ready. If installation stops early, run the installer again to resume it.
 
 ## Connect after installation

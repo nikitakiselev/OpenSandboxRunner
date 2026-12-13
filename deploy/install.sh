@@ -6,27 +6,27 @@ fail() {
     exit 1
 }
 
-# A streamed installer downloads the published source without requiring a checkout.
-if (( $# == 0 )) && [[ -z ${BASH_SOURCE[0]:-} ]]; then
-    set -- https://github.com/nikitakiselev/OpenSandboxRunner/archive/refs/heads/main.tar.gz
-fi
+(( $# <= 1 )) || fail 'Pass at most one source archive URL.'
+source_archive=${1:-}
 if (( $# == 1 )); then
-    [[ $1 == https://* ]] || fail 'The source archive URL must use HTTPS.'
-    checkout=$(mktemp -d)
-    trap 'rm -rf -- "$checkout"' EXIT
-    curl --proto '=https' --proto-redir '=https' -fsSL -- "$1" |
-        tar -xz --strip-components=1 --no-same-owner --no-same-permissions -C "$checkout"
-    bash "$checkout/deploy/install.sh"
-    exit
+    [[ $source_archive == https://* ]] || fail 'The source archive URL must use HTTPS.'
 fi
-(( $# == 0 )) || fail 'Pass at most one source archive URL.'
-[[ -n ${BASH_SOURCE[0]:-} ]] || fail 'Pass the source archive URL when streaming the installer.'
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-[[ -f go.mod && -f deploy/snx.service ]] || fail 'Run this script from a source checkout.'
+repository=https://github.com/nikitakiselev/OpenSandboxRunner
+
+download() {
+    curl --proto '=https' --proto-redir '=https' -fsSL "$@"
+}
 
 if (( EUID != 0 )); then
     command -v sudo >/dev/null || fail 'Installation requires root privileges.'
-    exec sudo -n --preserve-env=SSH_CONNECTION bash "$PWD/deploy/install.sh"
+    if [[ -n ${BASH_SOURCE[0]:-} ]]; then
+        exec sudo -n --preserve-env=SSH_CONNECTION bash "${BASH_SOURCE[0]}" "$@"
+    fi
+    installer=${BASH_EXECUTION_STRING:-}
+    if [[ -z $installer ]]; then
+        installer=$(download https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/main/deploy/install.sh)
+    fi
+    exec sudo -n --preserve-env=SSH_CONNECTION bash -c "$installer" -- "$@"
 fi
 [[ -r /etc/os-release ]] || fail 'Ubuntu 24.04 is required.'
 . /etc/os-release
@@ -96,12 +96,45 @@ if [[ ! -d $plan ]]; then
     fi
 fi
 
-printf 'Installing dependencies and building snx...\n'
+arch=$(dpkg --print-architecture)
+case "$arch" in
+    amd64|arm64) asset="snx-linux-$arch" ;;
+    *) fail "No OpenSandboxRunner binary for Linux $arch. Use amd64 or arm64." ;;
+esac
+
+if [[ -f $plan/release-tag ]]; then
+    tag=$(<"$plan/release-tag")
+else
+    release_url=$(download --head --output /dev/null --write-out '%{url_effective}' \
+        "$repository/releases/latest") || fail 'Could not find a published GitHub release.'
+    [[ $release_url == "$repository/releases/tag/"* ]] || fail 'No published GitHub release was found.'
+    tag=${release_url#"$repository/releases/tag/"}
+fi
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Expected a stable GitHub release tag.'
+release_assets="$repository/releases/download/$tag"
+printf 'Downloading OpenSandboxRunner %s for Linux %s...\n' "$tag" "$arch"
+download --output "$work/SHA256SUMS" "$release_assets/SHA256SUMS" || fail "Could not download checksums for $tag."
+checksum=$(awk -v asset="$asset" 'NF == 2 && $2 == asset { print $1 }' "$work/SHA256SUMS")
+[[ $checksum =~ ^[[:xdigit:]]{64}$ ]] || fail "Expected one SHA-256 checksum for $asset in $tag."
+download --output "$work/snx" "$release_assets/$asset" || fail "Could not download $asset for $tag."
+printf '%s  %s\n' "$checksum" "$work/snx" | sha256sum --check --status || fail "SHA-256 mismatch for $asset in $tag."
+
+if [[ -z ${BASH_SOURCE[0]:-} || -n $source_archive ]]; then
+    # Use the release's service and configuration files for streamed installs.
+    source_archive=${source_archive:-"$repository/archive/refs/tags/$tag.tar.gz"}
+    mkdir "$work/source"
+    download "$source_archive" |
+        tar -xz --strip-components=1 --no-same-owner --no-same-permissions -C "$work/source"
+    cd -- "$work/source"
+else
+    cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fi
+[[ -f deploy/snx.service && -f deploy/snx.json ]] || fail 'The source files are missing the runner service or configuration.'
+
+printf 'Installing dependencies...\n'
 packages=(incus dnsmasq-base nftables iptables iproute2 e2fsprogs jq git curl ca-certificates python3)
-command -v go >/dev/null || packages+=(golang-go)
 apt-get update
 apt-get -y --no-install-recommends -o Dpkg::Options::=--force-confold install "${packages[@]}"
-CGO_ENABLED=0 GOTOOLCHAIN=auto go build -mod=readonly -o "$work/snx" ./cmd/snx
 systemctl start incus.service
 
 if [[ ! -d $plan ]]; then
@@ -248,6 +281,7 @@ config["defaults"].update(cpu=cpu, ram=f"{ram}MiB", disk=f"{disk}GiB", gpu=False
 (output / "client").write_text(client_address)
 PY
     nft -c -f "$stage/bridge.nft"
+    printf '%s\n' "$tag" > "$stage/release-tag"
     mv -T -- "$stage" "$plan"
     stage=
 fi
