@@ -1,15 +1,108 @@
 # OpenSandboxRunner
 
-OpenSandboxRunner runs disposable Linux sandboxes for testing local Git commits.
-Its `snx` utility exposes an HTTP API and MCP tools for delivering code, running
-commands, publishing ports, and retrieving files.
+OpenSandboxRunner runs disposable Linux sandboxes. Use MCP or HTTP to run
+commands, publish ports, and transfer files. Push commits to a sandbox with Git.
+
+## Table of contents
+
+- [Install](#install)
+- [Update](#update)
+- [Uninstall](#uninstall)
+- [Configure MCP](#configure-mcp)
+  - [OpenCode](#opencode)
+  - [Codex](#codex)
+- [Agent skill](#agent-skill)
+- [Releases](#releases)
+
+## Install
+
+On Ubuntu 24.04 with Bash, `curl`, systemd, and loop devices, run this as root
+or as a user with passwordless `sudo`.
 
 ```bash
 bash -c 'installer=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/main/deploy/install.sh) && bash -c "$installer"'
 ```
 
-- [Install on Ubuntu](docs/host.md)
-- [Uninstall](docs/uninstall.md)
-- [Agent skill](.agents/skills/snx-runner/SKILL.md)
+Use the printed MCP URL to [configure your client](#configure-mcp). See the
+[server access and recovery guide](docs/host.md) for details.
 
-The running server serves its OpenAPI schema at `/openapi.json`.
+## Update
+
+Rerunning the installer after a completed install starts the existing service
+and prints its URLs. To move to the latest code on `main`, first copy out any
+sandbox files you need. Then [uninstall](#uninstall) and
+[install again](#install).
+
+## Uninstall
+
+Run this on the server with Bash and `curl`, as root or as a user with
+passwordless `sudo`. It removes the runner, its configuration, and all its
+sandboxes and their files.
+
+```bash
+bash -c 'uninstaller=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/refs/heads/main/deploy/uninstall.sh) && bash -c "$uninstaller"'
+```
+
+Remove the `snx` entry from your MCP client. See the
+[removal guide](docs/uninstall.md) if you also want to remove Incus.
+
+## Configure MCP
+
+Run the client from a computer that can reach the runner. Replace `MCP_URL`
+below with the full MCP URL printed by the installer, including `/mcp`. After
+setup, ask your client to call `runner_info` and `image_list` through `snx`.
+You should see the runner's capacity and the `ubuntu-base` image.
+
+### OpenCode
+
+With OpenCode 2, run this from your project root.
+
+```bash
+opencode mcp add snx --url 'MCP_URL'
+```
+
+See the [OpenCode MCP guide](https://opencode.ai/docs/mcp-servers/).
+
+### Codex
+
+Add this to `.codex/config.toml` in your project root. Codex loads this file
+when you trust the project.
+
+```toml
+[mcp_servers.snx]
+url = "MCP_URL"
+```
+
+See the [Codex MCP guide](https://developers.openai.com/codex/mcp).
+
+## Agent skill
+
+The [`snx-runner` skill](skills/snx-runner/SKILL.md) shows your coding agent how
+to create and remove sandboxes, run commands inside them, transfer files, and
+publish ports, etc. You need Node.js with `npx` and Git. Run this from your
+project root.
+
+```bash
+npx skills add nikitakiselev/OpenSandboxRunner --skill snx-runner
+```
+
+Ask your agent to use `snx-runner` to create a sandbox, run `uname -s` inside
+it, and remove it when finished.
+
+## Releases
+
+Download Linux amd64 and arm64 binaries and SHA-256 checksums from
+[GitHub Releases](https://github.com/nikitakiselev/OpenSandboxRunner/releases).
+
+Release Please prepares a PR with the next version and `CHANGELOG.md`. Use
+Conventional Commits in PR titles and commits on `main`. `fix:` bumps the
+patch version, `feat:` bumps the minor version, and `!` or a `BREAKING CHANGE:`
+footer bumps the major version. Use `docs:` for documentation-only changes.
+
+Enable **Allow GitHub Actions to create and approve pull requests** in the
+repository's Actions settings. Approve the workflow runs on the bot PR, review
+the changelog, and merge when ready. The Release workflow builds from the tag
+and publishes the draft once the binaries and checksums are verified.
+
+If publication fails, re-run the failed jobs. To rebuild an existing draft,
+open **Actions → Release → Run workflow**, select `main`, and enter its tag.
