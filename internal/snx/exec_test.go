@@ -1,0 +1,167 @@
+package snx
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestLostObserver(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	e, err := f.s.Exec(ctx, id, Command{Command: "sleep 30"})
+	require.NoError(t, err)
+	f.host.lose()
+	p, err := f.s.Execution(ctx, id, e.ID, 0)
+	require.NoError(t, err)
+	require.Equal(t, ExecutionInterrupted, p.Execution.State)
+	_, err = f.s.claim(ctx, id, "receive")
+	require.ErrorIs(t, err, ErrBusy)
+	require.NoError(t, f.s.Stop(ctx, id))
+	require.NoError(t, f.s.Start(ctx, id))
+	release, err := f.s.claim(ctx, id, "receive")
+	require.NoError(t, err)
+	release()
+}
+
+func TestLateResult(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		require.Equal(t, []string{"/bin/sh", "-c", "exit 17"}, p.Argv)
+		require.Equal(t, "/workspace", p.Dir)
+		require.Empty(t, p.Env)
+		return fakeHandle{wait: func() (int, error) {
+			_, err := p.Stdout.Write([]byte(strings.Repeat("x", 2<<20)))
+			return 17, err
+		}}, nil
+	}
+	request, cancel := context.WithCancel(ctx)
+	e, err := f.s.Exec(request, id, Command{Command: "exit 17"})
+	cancel()
+	require.NoError(t, err)
+	watch, err := f.s.Watch(ctx, id, e.ID)
+	require.NoError(t, err)
+	var events []Event
+	for event := range watch {
+		events = append(events, event)
+	}
+	require.Equal(t, "id", events[0].Type)
+	require.Equal(t, "exit", events[len(events)-1].Type)
+	p, err := f.s.Execution(ctx, id, e.ID, 0)
+	require.NoError(t, err)
+	require.True(t, p.Truncated)
+	require.Equal(t, 17, *p.Execution.ExitCode)
+	require.Positive(t, p.NextCursor)
+	n := 0
+	for _, c := range p.Chunks {
+		n += len(c.Data)
+	}
+	require.Equal(t, 1<<20, n)
+}
+
+func TestClaim(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	release, err := f.s.claim(ctx, id, "prepare")
+	require.NoError(t, err)
+	release()
+	next, err := f.s.claim(ctx, id, "receive")
+	require.NoError(t, err)
+	release()
+	_, err = f.s.claim(ctx, id, "upload")
+	require.ErrorIs(t, err, ErrBusy)
+	next()
+	f.now = f.now.Add(24 * time.Hour)
+	_, err = f.s.Exec(ctx, id, Command{Command: "true"})
+	require.ErrorIs(t, err, ErrExpired)
+}
+
+func TestLaunchFailure(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	f.host.run = func(context.Context, Process) (Handle, error) { return nil, errors.New("launch failed") }
+	e, err := f.s.Exec(ctx, id, Command{Command: "echo ok"})
+	require.NoError(t, err)
+	require.Equal(t, ExecutionFailed, e.State)
+	release, err := f.s.claim(ctx, id, "receive")
+	require.NoError(t, err)
+	release()
+}
+
+func TestRecoverExec(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	e := Execution{ID: "recovered", State: ExecutionRunning, StartedAt: f.now, Command: "test"}
+	require.NoError(t, f.s.reserveOperation(ctx, id, "exec", e.ID, &e))
+	require.NoError(t, f.s.recordHandle(ctx, e.ID, "op-1"))
+	f.host.run = func(context.Context, Process) (Handle, error) { t.Fatal("command replay"); return nil, nil }
+	ready := make(chan struct{})
+	f.host.observe = func(ctx context.Context, op string) (Handle, error) {
+		require.Equal(t, "op-1", op)
+		return fakeHandle{wait: func() (int, error) { <-ready; return 9, nil }}, nil
+	}
+	require.NoError(t, f.s.RecoverExec(ctx))
+	_, err := f.s.claim(ctx, id, "receive")
+	require.ErrorIs(t, err, ErrBusy)
+	close(ready)
+	require.Eventually(t, func() bool {
+		p, err := f.s.Execution(ctx, id, e.ID, 0)
+		return err == nil && p.Execution.ExitCode != nil && *p.Execution.ExitCode == 9
+	}, 3*time.Second, time.Millisecond)
+	release, err := f.s.claim(ctx, id, "receive")
+	require.NoError(t, err)
+	release()
+}
+
+func TestWatchConcurrent(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	ready := make(chan struct{})
+	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		_, err := p.Stdout.Write([]byte("first"))
+		require.NoError(t, err)
+		return fakeHandle{wait: func() (int, error) {
+			<-ready
+			_, err := p.Stderr.Write([]byte("last"))
+			return 0, err
+		}}, nil
+	}
+	e, err := f.s.Exec(ctx, id, Command{Command: "test"})
+	require.NoError(t, err)
+	slow, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = f.s.Watch(slow, id, e.ID)
+	require.NoError(t, err)
+	stream, err := f.s.Watch(ctx, id, e.ID)
+	require.NoError(t, err)
+	close(ready)
+	var events []Event
+	for event := range stream {
+		events = append(events, event)
+	}
+	require.Equal(t, []Event{
+		{Type: "id", ID: e.ID, Cursor: 1},
+		{Type: "stdout", Cursor: 6, Data: "first"},
+		{Type: "stderr", Cursor: 10, Data: "last"},
+		{Type: "exit", Cursor: 11, ExitCode: new(0), State: ExecutionCompleted},
+	}, events)
+	page, err := f.s.Execution(ctx, id, e.ID, 6)
+	require.NoError(t, err)
+	require.Equal(t, events[2:3], page.Chunks)
+}
+
+func TestUncertainLaunch(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	f.host.run = func(context.Context, Process) (Handle, error) { return nil, errExecUncertain }
+	e, err := f.s.Exec(ctx, id, Command{Command: "test"})
+	require.NoError(t, err)
+	require.Equal(t, ExecutionInterrupted, e.State)
+	_, err = f.s.claim(ctx, id, "receive")
+	require.ErrorIs(t, err, ErrBusy)
+}

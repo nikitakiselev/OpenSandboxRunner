@@ -1,6 +1,9 @@
 package snx
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 type Instance struct {
 	ID, Name string
@@ -8,7 +11,22 @@ type Instance struct {
 	State    SandboxState
 }
 
+type Process struct {
+	Argv           []string
+	Dir            string
+	Env            map[string]string
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+}
+
+type Handle interface {
+	ID() string
+	Wait() (int, error)
+}
+
 type Host interface {
+	Run(context.Context, string, Process) (Handle, error)
+	Observe(context.Context, string, string) (Handle, error)
 	Inventory(context.Context) (Info, []Image, error)
 	// Provision starts the new instance and initializes its empty workspace.
 	Provision(context.Context, Sandbox) error

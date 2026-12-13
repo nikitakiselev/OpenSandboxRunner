@@ -148,8 +148,14 @@ func (s *Service) Stop(ctx context.Context, id string) error {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
+	if err = s.awaitLaunch(ctx, id); err != nil {
+		return errors.Join(err, s.transition(ctx, id, Stopping, Failed, err.Error()))
+	}
 	if err = s.host.Power(ctx, b, false); err != nil {
 		return errors.Join(hostError(id, err), s.transition(ctx, id, Stopping, Failed, err.Error()))
+	}
+	if err = s.interruptStopped(ctx, id); err != nil {
+		return err
 	}
 	return s.db.Stopped(id)
 }

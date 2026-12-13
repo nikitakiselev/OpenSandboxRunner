@@ -3,6 +3,7 @@ package snx
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 )
 
@@ -24,14 +25,20 @@ func DefaultConfig() Config {
 }
 
 type Service struct {
-	db   *Store
-	host Host
-	cfg  Config
-	now  func() time.Time
+	daemon    context.Context
+	launching sync.Map // execution ID -> chan struct{}, closed after Host.Run returns
+	db        *Store
+	host      Host
+	cfg       Config
+	now       func() time.Time
 }
 
 func New(db *Store, h Host, c Config, now func() time.Time) *Service {
-	return &Service{db: db, host: h, cfg: c, now: now}
+	return NewWithContext(context.Background(), db, h, c, now)
+}
+
+func NewWithContext(ctx context.Context, db *Store, h Host, c Config, now func() time.Time) *Service {
+	return &Service{daemon: ctx, db: db, host: h, cfg: c, now: now}
 }
 
 func hostError(id string, err error) error {
