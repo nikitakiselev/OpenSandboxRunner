@@ -33,11 +33,32 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Exec(schema); err != nil {
+	if err = initSchema(db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &Store{sql: db, now: time.Now}, nil
+}
+
+func initSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(schema); err != nil {
+		return err
+	}
+	var dynamic bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ports') WHERE name='dynamic')").Scan(&dynamic); err != nil {
+		return err
+	}
+	if !dynamic {
+		if _, err = tx.Exec("ALTER TABLE ports ADD COLUMN dynamic INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.sql.Close() }

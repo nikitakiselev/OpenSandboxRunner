@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS ports (
     address TEXT NOT NULL,
     protocol TEXT NOT NULL,
     host_port INTEGER NOT NULL,
+    dynamic INTEGER NOT NULL DEFAULT 0,
     port INTEGER NOT NULL,
     state TEXT NOT NULL,
     UNIQUE (address, protocol, host_port),

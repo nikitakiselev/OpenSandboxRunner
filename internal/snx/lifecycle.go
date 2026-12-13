@@ -45,25 +45,46 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Sandbox, error) {
 	if err != nil {
 		return Sandbox{}, hostError("", err)
 	}
-	var fp string
+	var image Image
 	for _, img := range images {
 		if img.Fingerprint == in.Template {
-			fp = img.Fingerprint
+			image = img
 			break
 		}
 		if slices.Contains(img.Aliases, in.Template) {
-			fp = img.Fingerprint
+			image = img
 		}
 	}
-	if fp == "" {
+	if image.Fingerprint == "" {
 		return Sandbox{}, fault("not_found", "", fmt.Errorf("local template %q: %w", in.Template, ErrNotFound))
 	}
+	ports, err := imagePorts(image)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	for _, request := range in.Publish {
+		if err = validatePort("", request); err != nil {
+			return Sandbox{}, err
+		}
+	}
+	ports = append(ports, in.Publish...)
+	// Assign explicit ports first so automatic choices cannot take them.
+	slices.SortStableFunc(ports, func(a, b PublishInput) int {
+		switch {
+		case a.HostPort != 0 && b.HostPort == 0:
+			return -1
+		case a.HostPort == 0 && b.HostPort != 0:
+			return 1
+		default:
+			return 0
+		}
+	})
 	var random [16]byte
 	rand.Read(random[:])
 	id := "sbx-" + hex.EncodeToString(random[:])
 	d := s.cfg.Defaults
 	b := Sandbox{
-		ID: id, Name: valueOr(in.Name, id), Template: in.Template, Fingerprint: fp,
+		ID: id, Name: valueOr(in.Name, id), Template: in.Template, Fingerprint: image.Fingerprint,
 		CreatedAt: s.now().UTC(), State: Creating,
 		Limits: Limits{
 			CPU: valueOr(in.CPU, d.CPU), RAM: valueOr(in.RAM, d.RAM), Disk: valueOr(in.Disk, d.Disk),
@@ -84,6 +105,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Sandbox, error) {
 	}
 	info.Capacity.KeepRAM = s.cfg.KeepRAM
 	info.Capacity.KeepDisk = s.cfg.KeepDisk
+	unlock := s.lockPorts(id)
+	defer unlock()
 	err = s.db.reserve(ctx, Reservation{ID: id, Name: b.Name, CPU: b.CPU, RAM: ram, Disk: disk}, info.Capacity, &b)
 	if err != nil {
 		return Sandbox{}, err
@@ -93,6 +116,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Sandbox, error) {
 	err = s.host.Provision(ctx, b)
 	if err == nil {
 		err = s.host.Probe(ctx, id)
+	}
+	for _, request := range ports {
+		if err != nil {
+			break
+		}
+		_, err = s.publish(ctx, id, request)
 	}
 	if err == nil {
 		err = s.transition(ctx, id, Creating, Running, "")
@@ -137,6 +166,8 @@ func (s *Service) transition(ctx context.Context, id string, from, to SandboxSta
 }
 
 func (s *Service) Stop(ctx context.Context, id string) error {
+	unlock := s.lockPorts(id)
+	defer unlock()
 	b, err := s.Inspect(ctx, id)
 	if err != nil || b.State == Stopped {
 		return err
@@ -161,10 +192,15 @@ func (s *Service) Stop(ctx context.Context, id string) error {
 	if err = s.interruptStopped(ctx, id); err != nil {
 		return err
 	}
+	if err = s.stopPorts(ctx, id); err != nil {
+		return errors.Join(err, s.transition(ctx, id, Stopping, Failed, err.Error()))
+	}
 	return s.db.Stopped(id)
 }
 
 func (s *Service) Start(ctx context.Context, id string) error {
+	unlock := s.lockPorts(id)
+	defer unlock()
 	b, err := s.Inspect(ctx, id)
 	if err != nil || b.State == Running {
 		return err
@@ -188,12 +224,18 @@ func (s *Service) Start(ctx context.Context, id string) error {
 		err = s.host.Probe(ctx, id)
 	}
 	if err == nil {
+		err = s.restorePorts(ctx, id)
+	}
+	if err == nil {
 		err = s.transition(ctx, id, Starting, Running, "")
 	}
 	if err == nil {
 		return nil
 	}
 	if stopErr := s.host.Power(ctx, b, false); stopErr != nil {
+		return errors.Join(hostError(id, err), stopErr, s.transition(ctx, id, Starting, Failed, stopErr.Error()))
+	}
+	if stopErr := s.stopPorts(ctx, id); stopErr != nil {
 		return errors.Join(hostError(id, err), stopErr, s.transition(ctx, id, Starting, Failed, stopErr.Error()))
 	}
 	return errors.Join(hostError(id, err), s.db.Stopped(id))

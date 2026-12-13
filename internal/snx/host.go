@@ -33,6 +33,8 @@ type Host interface {
 	// Power only returns nil after confirming the requested state.
 	Power(context.Context, Sandbox, bool) error
 	Probe(context.Context, string) error
+	// Proxy changes one tracked device. Removing an absent device or instance succeeds.
+	Proxy(context.Context, string, Port, bool) error
 	Instances(context.Context) ([]Instance, error)
 	// Destroy must check ownership, and succeeds for absent instances.
 	Destroy(context.Context, string) error

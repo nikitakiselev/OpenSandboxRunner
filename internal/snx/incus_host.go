@@ -80,7 +80,7 @@ func (h *IncusHost) Inventory(ctx context.Context) (Info, []Image, error) {
 			item.Aliases = append(item.Aliases, a.Name)
 		}
 		for k, v := range img.Properties {
-			if strings.HasPrefix(k, "user.snx.port.") {
+			if strings.HasPrefix(k, imagePortPrefix) {
 				item.Properties[k] = v
 			}
 		}

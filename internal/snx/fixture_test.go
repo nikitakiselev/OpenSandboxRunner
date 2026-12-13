@@ -3,6 +3,7 @@ package snx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,10 +29,14 @@ func fixture(t *testing.T) *testFixture {
 	db.now = func() time.Time { return f.now }
 	f.host = &fakeHost{t: t, db: db, lost: make(chan struct{}),
 		instances: map[string]Instance{},
+		occupied:  map[string]bool{},
+		proxies:   map[string]map[string]Port{},
 		images:    []Image{{Aliases: []string{"ubuntu-base"}, Fingerprint: strings.Repeat("a", 64)}},
 		info:      Info{CPU: 8, Capacity: Capacity{64 * gib, 64 * gib, 512 * gib, 512 * gib, 512 * gib, 4 * gib, 30 * gib}},
 	}
-	f.s = NewWithContext(t.Context(), db, f.host, DefaultConfig(), db.now)
+	cfg := DefaultConfig()
+	cfg.Listen = "192.168.88.68:8080"
+	f.s = NewWithContext(t.Context(), db, f.host, cfg, db.now)
 	return f
 }
 
@@ -44,9 +49,12 @@ type fakeHost struct {
 	driftRAM                      string
 	mu                            sync.Mutex
 	instances                     map[string]Instance
+	occupied                      map[string]bool
+	proxies                       map[string]map[string]Port
 	info                          Info
 	images                        []Image
 	probeErr, destroyErr, stopErr error
+	proxyAddErr, proxyRemoveErr   error
 }
 
 func (h *fakeHost) Inventory(context.Context) (Info, []Image, error) { return h.info, h.images, nil }
@@ -69,6 +77,9 @@ func (h *fakeHost) Power(ctx context.Context, b Sandbox, on bool) error {
 	if on {
 		if h.driftRAM != "" && b.RAM != h.driftRAM {
 			return errors.New("memory mismatch")
+		}
+		if i.State != Running && len(h.proxies[id]) > 0 {
+			return errors.New("unexpected expanded instance devices")
 		}
 		i.State = Running
 	} else {
@@ -100,6 +111,7 @@ func (h *fakeHost) Destroy(ctx context.Context, id string) error {
 		return h.destroyErr
 	}
 	delete(h.instances, id)
+	delete(h.proxies, id)
 	return nil
 }
 
@@ -108,6 +120,40 @@ func (f *testFixture) running(t *testing.T) string {
 	b, err := f.s.Create(t.Context(), CreateInput{Template: "ubuntu-base"})
 	require.NoError(t, err)
 	return b.ID
+}
+
+func (h *fakeHost) Proxy(ctx context.Context, id string, p Port, add bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !add {
+		if h.proxyRemoveErr != nil {
+			return h.proxyRemoveErr
+		}
+		delete(h.proxies[id], p.ID)
+		return nil
+	}
+	if h.instances[id].State != Running {
+		return errors.New("instance is stopped")
+	}
+	key := fmt.Sprintf("%s:%d", p.Protocol, p.HostPort)
+	if h.occupied[key] {
+		return ErrPortBusy
+	}
+	for sandbox, ports := range h.proxies {
+		if h.instances[sandbox].State != Running {
+			continue
+		}
+		for _, other := range ports {
+			if other.ID != p.ID && other.Host == p.Host && other.HostPort == p.HostPort && other.Protocol == p.Protocol {
+				return ErrPortBusy
+			}
+		}
+	}
+	if h.proxies[id] == nil {
+		h.proxies[id] = map[string]Port{}
+	}
+	h.proxies[id][p.ID] = p
+	return h.proxyAddErr
 }
 
 type fakeHandle struct{ wait func() (int, error) }
