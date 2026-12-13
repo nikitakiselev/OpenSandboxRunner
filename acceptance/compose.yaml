@@ -1,0 +1,35 @@
+name: snx-test
+services:
+  echo:
+    image: snx-python:local
+    pull_policy: never
+    network_mode: host
+    restart: always
+    volumes:
+      - ./current:/app:ro
+      - state:/data
+    command:
+      - python3
+      - -u
+      - -c
+      - |
+        import http.server, pathlib, socket, threading
+        marker = pathlib.Path("/app/marker").read_bytes().strip()
+        state = pathlib.Path("/data/first")
+        if not state.exists():
+            state.write_bytes(marker)
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(state.read_bytes() if self.path == "/first" else marker)
+        def udp():
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind(("0.0.0.0", 8125))
+                while True:
+                    data, addr = sock.recvfrom(1024)
+                    sock.sendto(marker + data, addr)
+        threading.Thread(target=udp, daemon=True).start()
+        http.server.ThreadingHTTPServer(("", 8000), Handler).serve_forever()
+volumes:
+  state:

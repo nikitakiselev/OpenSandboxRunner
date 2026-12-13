@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+timeout 60 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
+docker compose version
+docker image inspect snx-python:local >/dev/null

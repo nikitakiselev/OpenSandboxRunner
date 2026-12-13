@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+git submodule sync --recursive
+# Only fixture repositories in this throwaway guest use the file transport.
+result=0
+git -c protocol.file.allow=always submodule update --init --recursive || result=$?
+python3 - <<'PY'
+from pathlib import Path
+import subprocess, sys
+
+def verify(root):
+    entries = subprocess.check_output(["git", "ls-tree", "-rz", "HEAD"], cwd=root)
+    for entry in entries.split(b"\x00"):
+        if not entry.startswith(b"160000 "):
+            continue
+        meta, name = entry.split(b"\t", 1)
+        sha = meta.split()[2].decode()
+        path = root / name.decode()
+        if not (path / ".git").exists() or subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=path, text=True).strip() != sha:
+            sys.exit(f"missing gitlink {path} {sha}")
+        verify(path)
+
+verify(Path("."))
+PY
+exit "$result"

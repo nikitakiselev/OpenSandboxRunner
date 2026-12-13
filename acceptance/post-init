@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/test
+if [[ ${1-} != refresh ]]; then
+    count=0
+    if [[ -f count ]]; then read -r count <count; fi
+    echo "$((count+1))" >count
+    if [[ -e /workspace/fail-once && $count == 0 ]]; then
+        echo 'injected post-init failure' >&2
+        exit 17
+    fi
+fi
+# Re-resolve the symlink on each deployment. Autostart never names a worktree.
+install -D -m644 "$(realpath /workspace)/marker" /opt/test/current/marker
+docker compose up -d --force-recreate --wait
