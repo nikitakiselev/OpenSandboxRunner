@@ -148,7 +148,7 @@ func (s *Service) Stop(ctx context.Context, id string) error {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	if err = s.host.Power(ctx, id, false); err != nil {
+	if err = s.host.Power(ctx, b, false); err != nil {
 		return errors.Join(hostError(id, err), s.transition(ctx, id, Stopping, Failed, err.Error()))
 	}
 	return s.db.Stopped(id)
@@ -173,7 +173,7 @@ func (s *Service) Start(ctx context.Context, id string) error {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	err = s.host.Power(ctx, id, true)
+	err = s.host.Power(ctx, b, true)
 	if err == nil {
 		err = s.host.Probe(ctx, id)
 	}
@@ -183,7 +183,7 @@ func (s *Service) Start(ctx context.Context, id string) error {
 	if err == nil {
 		return nil
 	}
-	if stopErr := s.host.Power(ctx, id, false); stopErr != nil {
+	if stopErr := s.host.Power(ctx, b, false); stopErr != nil {
 		return errors.Join(hostError(id, err), stopErr, s.transition(ctx, id, Starting, Failed, stopErr.Error()))
 	}
 	return errors.Join(hostError(id, err), s.db.Stopped(id))

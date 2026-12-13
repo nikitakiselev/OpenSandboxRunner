@@ -110,15 +110,10 @@ func owned(i *api.Instance, id string) bool {
 	return id != "" && i.Name == id && i.Type == "container" && i.Config["user.snx.managed"] == "true" && i.Config["user.snx.id"] == id
 }
 
-func validateInstance(c Config, i *api.Instance, id string) error {
-	if !owned(i, id) || !slices.Equal(i.Profiles, []string{c.Profile}) {
+func validateInstance(c Config, i *api.Instance, b Sandbox) error {
+	if !owned(i, b.ID) || !slices.Equal(i.Profiles, []string{c.Profile}) {
 		return errors.New("instance ownership or profile mismatch")
 	}
-	cpu, err := strconv.ParseInt(i.Config["limits.cpu"], 10, 64)
-	if err != nil || cpu < 1 {
-		return errors.New("invalid CPU limit")
-	}
-	b := Sandbox{ID: id, Limits: Limits{CPU: cpu, RAM: i.Config["limits.memory"], Disk: i.Devices["root"]["size"], GPU: i.Devices["gpu"] != nil}}
 	expected := instanceRequest(c, b)
 	for key, v := range expected.Config {
 		if v == "" || i.ExpandedConfig[key] != v {
@@ -186,25 +181,23 @@ func (h *IncusHost) Provision(ctx context.Context, b Sandbox) error {
 	if err = waitIncus(client.CreateInstance(instanceRequest(h.cfg, b))); err != nil {
 		return err
 	}
-	if err = h.power(client, b.ID, true); err != nil {
+	if err = h.power(client, b, true); err != nil {
 		return err
 	}
-	if err = probe(ctx, client, b.ID); err != nil {
-		return err
-	}
-	return guestCommand(client, b.ID, "/bin/sh", "-ec", "mkdir -p /var/lib/snx/trees; mkdir /var/lib/snx/trees/empty; ln -sT /var/lib/snx/trees/empty /workspace")
+	return probe(ctx, h.connect, b.ID, true)
 }
 
-func (h *IncusHost) Power(ctx context.Context, id string, on bool) error {
+func (h *IncusHost) Power(ctx context.Context, b Sandbox, on bool) error {
 	client, err := h.connect(ctx)
 	if err != nil {
 		return err
 	}
 	defer client.Disconnect()
-	return h.power(client, id, on)
+	return h.power(client, b, on)
 }
 
-func (h *IncusHost) power(client incus.InstanceServer, id string, on bool) error {
+func (h *IncusHost) power(client incus.InstanceServer, b Sandbox, on bool) error {
+	id := b.ID
 	i, _, err := client.GetInstance(id)
 	if err != nil {
 		return err
@@ -217,7 +210,7 @@ func (h *IncusHost) power(client incus.InstanceServer, id string, on bool) error
 		if err = h.checkProfile(client); err != nil {
 			return err
 		}
-		if err = validateInstance(h.cfg, i, id); err != nil {
+		if err = validateInstance(h.cfg, i, b); err != nil {
 			return err
 		}
 		// A dir pool may silently skip size enforcement. Incus reads project
@@ -226,7 +219,7 @@ func (h *IncusHost) power(client incus.InstanceServer, id string, on bool) error
 		if err != nil {
 			return fmt.Errorf("root quota: %w", err)
 		}
-		size, err := units.ParseByteSizeString(i.ExpandedDevices["root"]["size"])
+		size, err := units.ParseByteSizeString(b.Disk)
 		if err != nil || size <= 0 || vol.Usage == nil || vol.Usage.Total != size {
 			return errors.New("unable to confirm root quota")
 		}
@@ -248,9 +241,12 @@ func (h *IncusHost) power(client incus.InstanceServer, id string, on bool) error
 	return nil
 }
 
-func guestCommand(client incus.InstanceServer, id string, argv ...string) error {
+func guestCommand(ctx context.Context, client incus.InstanceServer, id string, argv ...string) error {
 	op, err := client.ExecInstance(id, api.InstanceExecPost{Command: argv}, nil)
-	if err = waitIncus(op, err); err != nil {
+	if err != nil {
+		return err
+	}
+	if err = op.WaitContext(ctx); err != nil {
 		return err
 	}
 	code, ok := op.Get().Metadata["return"].(float64)
@@ -260,24 +256,12 @@ func guestCommand(client incus.InstanceServer, id string, argv ...string) error 
 	return nil
 }
 
-func probe(ctx context.Context, client incus.InstanceServer, id string) error {
+// The Incus client binds HTTP calls to its connection context. Give the
+// request, readiness retries, operation wait and initialization one deadline.
+func probe(ctx context.Context, connect func(context.Context) (incus.InstanceServer, error), id string, initialize bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	for {
-		err := guestCommand(client, id, "/bin/true")
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(ctx.Err(), err)
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-}
-
-func (h *IncusHost) Probe(ctx context.Context, id string) error {
-	client, err := h.connect(ctx)
+	client, err := connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -289,7 +273,25 @@ func (h *IncusHost) Probe(ctx context.Context, id string) error {
 	if !owned(i, id) {
 		return errors.New("instance ownership mismatch")
 	}
-	return probe(ctx, client, id)
+	for {
+		err := guestCommand(ctx, client, id, "/bin/true")
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if initialize {
+		return guestCommand(ctx, client, id, "/bin/sh", "-ec", "mkdir -p /var/lib/snx/trees; mkdir /var/lib/snx/trees/empty; ln -sT /var/lib/snx/trees/empty /workspace")
+	}
+	return nil
+}
+
+func (h *IncusHost) Probe(ctx context.Context, id string) error {
+	return probe(ctx, h.connect, id, false)
 }
 
 func (h *IncusHost) Instances(ctx context.Context) ([]Instance, error) {
@@ -316,7 +318,7 @@ func (h *IncusHost) Destroy(ctx context.Context, id string) error {
 		return err
 	}
 	defer client.Disconnect()
-	if err = h.power(client, id, false); err != nil {
+	if err = h.power(client, Sandbox{ID: id}, false); err != nil {
 		if api.StatusErrorCheck(err, 404) {
 			return nil
 		}

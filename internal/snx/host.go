@@ -13,7 +13,7 @@ type Host interface {
 	// Provision starts the new instance and initializes its empty workspace.
 	Provision(context.Context, Sandbox) error
 	// Power only returns nil after confirming the requested state.
-	Power(context.Context, string, bool) error
+	Power(context.Context, Sandbox, bool) error
 	Probe(context.Context, string) error
 	Instances(context.Context) ([]Instance, error)
 	// Destroy must check ownership, and succeeds for absent instances.

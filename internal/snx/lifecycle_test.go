@@ -98,3 +98,22 @@ func TestLifecycleFingerprintPrecedesAlias(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fp, b.Fingerprint)
 }
+
+func TestStartUsesStoredLimits(t *testing.T) {
+	ctx := t.Context()
+	f := fixture(t)
+	b, err := f.s.Create(ctx, CreateInput{Template: "ubuntu-base", RAM: new("6GiB")})
+	require.NoError(t, err)
+	require.NoError(t, f.s.Stop(ctx, b.ID))
+	f.s.cfg.Defaults.RAM = "16GiB"
+	f.host.driftRAM = "16GiB"
+	require.Error(t, f.s.Start(ctx, b.ID))
+	after, err := f.s.Inspect(ctx, b.ID)
+	require.NoError(t, err)
+	require.Equal(t, Stopped, after.State)
+	f.host.driftRAM = "6GiB"
+	require.NoError(t, f.s.Start(ctx, b.ID))
+	got, err := f.s.Inspect(ctx, b.ID)
+	require.NoError(t, err)
+	require.Equal(t, "6GiB", got.RAM)
+}

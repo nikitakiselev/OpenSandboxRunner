@@ -2,6 +2,7 @@ package snx
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ func fixture(t *testing.T) *testFixture {
 }
 
 type fakeHost struct {
+	driftRAM                      string
 	mu                            sync.Mutex
 	instances                     map[string]Instance
 	info                          Info
@@ -51,7 +53,8 @@ func (h *fakeHost) Provision(ctx context.Context, b Sandbox) error {
 	return nil
 }
 
-func (h *fakeHost) Power(ctx context.Context, id string, on bool) error {
+func (h *fakeHost) Power(ctx context.Context, b Sandbox, on bool) error {
+	id := b.ID
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	i, ok := h.instances[id]
@@ -59,6 +62,9 @@ func (h *fakeHost) Power(ctx context.Context, id string, on bool) error {
 		return ErrNotFound
 	}
 	if on {
+		if h.driftRAM != "" && b.RAM != h.driftRAM {
+			return errors.New("memory mismatch")
+		}
 		i.State = Running
 	} else {
 		if h.stopErr != nil {
