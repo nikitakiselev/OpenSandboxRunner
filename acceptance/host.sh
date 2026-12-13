@@ -118,7 +118,7 @@ versions() {
     fi
 }
 expired() {
-    local deadline=$((SECONDS+180)) code
+    local deadline=$((SECONDS+180)) code instances
     while :; do
         code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$SNX_URL/api/v1/sandboxes/$1")
         if test "$code" = 404; then break; fi
@@ -126,8 +126,21 @@ expired() {
         (( SECONDS < deadline ))
         sleep 1
     done
-    test -z "$(incus list "$1" -c n --format csv)"
+    instances=$(incus list "$1" -c n --format csv)
+    test -z "$instances"
     echo "PASS $1 expired ($2)"
+}
+present_offline() {
+    local state instances
+    state=$(systemctl show snx --property=ActiveState --value)
+    test "$state" = inactive
+    instances=$(incus list "$1" -c n --format csv)
+    test "$instances" = "$1"
+    echo "SNX inactive, $1 present in Incus at $(date -u -Ins)"
+}
+start_daemon() {
+    systemctl start snx
+    curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$SNX_URL/api/v1/info" >/dev/null
 }
 temporary() {
     local body
@@ -137,7 +150,7 @@ temporary() {
 }
 expire() { api PATCH "/$1/ttl" "{\"ttl\":\"$2\"}" >/dev/null; }
 faults() (
-    local id='' old before after active app engine url
+    local id='' old before after active app engine url expiry deadline
     trap 'if [[ -n $id ]]; then api DELETE "/$id" >/dev/null; fi' EXIT
     versions
     gpu_check
@@ -174,13 +187,18 @@ faults() (
     expired "$id" command
     id=$(temporary "$base" restart)
     exclusive "$a" "$b" "$id"
-    expire "$id" 5s
-    trap 'systemctl start snx; api DELETE "/$id" >/dev/null' EXIT
+    expiry=$(api PATCH "/$id/ttl" '{"ttl":"5s"}' | jq -er .expires_at)
+    deadline=$(date -d "$expiry" +%s%N)
+    echo "TTL expires at $expiry"
+    trap 'start_daemon; api DELETE "/$id" >/dev/null' EXIT
     systemctl stop snx
+    present_offline "$id"
+    test "$(date +%s%N)" -lt "$deadline"
     sleep 6
-    systemctl start snx
+    test "$(date +%s%N)" -gt "$deadline"
+    present_offline "$id"
+    start_daemon
     trap 'api DELETE "/$id" >/dev/null' EXIT
-    curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$SNX_URL/api/v1/info" >/dev/null
     expired "$id" restart
     trap - EXIT
     exclusive "$a" "$b"

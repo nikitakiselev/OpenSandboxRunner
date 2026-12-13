@@ -156,21 +156,31 @@ func udp(id string) string {
 func checkNetwork() {
 	udpA, udpB := udp(a), udp(b)
 	check(udpA == "alpha" && udpB == "beta", "UDP: %q %q", udpA, udpB)
+	const lan = "192.168.88.123:22" // Known Homelab gateway, connect only.
+	conn, err := net.DialTimeout("tcp4", lan, 3*time.Second)
+	must(err)
+	must(conn.Close())
 	peer := guest(b, "hostname -I | awk '{print $1}'")
-	check(net.ParseIP(peer) != nil, "peer IP %s", peer)
+	check(net.ParseIP(peer).To4() != nil, "peer IP %s", peer)
+	check(guest(b, "curl --max-time 3 -fsS http://"+peer+":8000/") == "beta", "B is not serving beta on %s:8000", peer)
+	proxy := port(b, "web")
+	res, err := client.Get("http://" + proxy)
+	must(err)
+	check(string(read(res)) == "beta" && res.StatusCode == 200, "wrong proxy service %s", proxy)
+	fmt.Println("PASS positive controls", lan, peer+":8000", proxy)
 	cmd := fmt.Sprintf(`python3 - <<'PY'
 import concurrent.futures, socket
 def blocked(addr):
     host,port=addr.split(":")
     try:
         socket.create_connection((host,int(port)), timeout=2).close()
-    except OSError:
+    except TimeoutError:
         return True
     raise RuntimeError("unexpected connection to "+addr)
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
-    assert all(pool.map(blocked, [%q,%q,%q,"192.168.88.1:443"]))
+    assert all(pool.map(blocked, [%q,%q,%q,%q]))
 PY
-`, strings.TrimPrefix(endpoint, "http://"), peer+":8000", port(b, "web"))
+`, strings.TrimPrefix(endpoint, "http://"), peer+":8000", proxy, lan)
 	guest(a, cmd)
 	guest(a, "getent ahostsv4 example.com && curl -fsS --max-time 15 https://example.com/ >/dev/null")
 	fmt.Println("PASS UDP alpha/beta, blocked API/peer/proxy/LAN, DNS and HTTPS")
@@ -304,11 +314,28 @@ func checkLimits() {
 		paths = append(paths, box(id)+"/start")
 	}
 	race(paths, nil, "insufficient_resources")
-	publish := func(port int) obj { return obj{"host_port": port, "protocol": "tcp", "port": 8000} }
+
 	p, winner := race([]string{box(a) + "/ports", box(b) + "/ports"}, publish(31997), "port_busy")
 	defer call("DELETE", p+"/"+winner["id"].(string), nil, 200)
+	checkRollback()
+}
+
+func publish(port int) obj { return obj{"host_port": port, "protocol": "tcp", "port": 8000} }
+
+func checkRollback() {
 	// An explicit conflict at the second step must free the first address too.
-	failure := call("POST", "/sandboxes", obj{"template": base, "ram": "1GiB", "disk": "4GiB",
+	// Own the fixture even if create returns 200 unexpectedly or a failed
+	// rollback leaves a live instance. Never trust a conflicting ID alone.
+	name := "snx-test-" + a + "-rollback"
+	defer func() {
+		for _, item := range get("/sandboxes")["items"].([]any) {
+			sandbox := item.(obj)
+			if sandbox["name"] == name {
+				call("DELETE", box(sandbox["id"].(string)), nil, 200)
+			}
+		}
+	}()
+	failure := call("POST", "/sandboxes", obj{"name": name, "template": base, "ram": "1GiB", "disk": "4GiB",
 		"publish": []obj{publish(31996), publish(31997)}}, 409)
 	check(failure["code"] == "port_busy" && len(get("/sandboxes")["items"].([]any)) == 4, "rollback: %v", failure)
 	path := box(a) + "/ports"
