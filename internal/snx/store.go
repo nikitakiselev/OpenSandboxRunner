@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"path/filepath"
@@ -42,6 +43,12 @@ func Open(path string) (*Store, error) {
 func (s *Store) Close() error { return s.sql.Close() }
 
 func (s *Store) Reserve(ctx context.Context, r Reservation, c Capacity) error {
+	return s.reserve(ctx, r, c, nil)
+}
+
+// Persist creation metadata in the same transaction as the reservation.
+// A non-nil creation cannot accidentally restart an existing ID.
+func (s *Store) reserve(ctx context.Context, r Reservation, c Capacity, create *Sandbox) error {
 	tx, err := s.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -66,7 +73,7 @@ func (s *Store) Reserve(ctx context.Context, r Reservation, c Capacity) error {
 		}
 	case err != nil:
 		return err
-	case state != Stopped:
+	case create != nil || state != Stopped:
 		return fault("busy", r.ID, ErrBusy)
 	default:
 		// The stopped sandbox already holds its disk quota.
@@ -90,9 +97,23 @@ func (s *Store) Reserve(ctx context.Context, r Reservation, c Capacity) error {
 		_, err = tx.ExecContext(ctx, `UPDATE sandboxes SET state=?,reserved_cpu=cpu,reserved_ram=ram WHERE id=?`, Starting, r.ID)
 	} else {
 		now := s.now().UTC().Format(time.RFC3339Nano)
+		var expires *string
+		fingerprint, config := "", "{}"
+		if create != nil {
+			now = create.CreatedAt.Format(time.RFC3339Nano)
+			fingerprint = create.Fingerprint
+			if create.ExpiresAt != nil {
+				expires = new(create.ExpiresAt.Format(time.RFC3339Nano))
+			}
+			raw, err := json.Marshal(sandboxConfig{create.Template, create.Limits})
+			if err != nil {
+				return err
+			}
+			config = string(raw)
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO sandboxes
- (id,name,state,cpu,ram,reserved_cpu,reserved_ram,reserved_disk,created_at)
- VALUES(?,?,?,?,?,?,?,?,?)`, r.ID, r.Name, Creating, r.CPU, r.RAM, r.CPU, r.RAM, r.Disk, now)
+ (id,name,state,cpu,ram,reserved_cpu,reserved_ram,reserved_disk,created_at,fingerprint,config,expires_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.Name, Creating, r.CPU, r.RAM, r.CPU, r.RAM, r.Disk, now, fingerprint, config, expires)
 		if err == nil {
 			_, err = tx.ExecContext(ctx, "INSERT INTO workspace(id,updated_at) VALUES(?,?)", r.ID, now)
 		}

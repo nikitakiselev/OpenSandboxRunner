@@ -1,7 +1,10 @@
 package snx
 
 import (
+	"context"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,8 +12,10 @@ import (
 )
 
 type testFixture struct {
-	db  *Store
-	now time.Time
+	s    *Service
+	host *fakeHost
+	db   *Store
+	now  time.Time
 }
 
 func fixture(t *testing.T) *testFixture {
@@ -20,5 +25,69 @@ func fixture(t *testing.T) *testFixture {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	f := &testFixture{db: db, now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
 	db.now = func() time.Time { return f.now }
+	f.host = &fakeHost{
+		instances: map[string]Instance{},
+		images:    []Image{{Aliases: []string{"ubuntu-base"}, Fingerprint: strings.Repeat("a", 64)}},
+		info:      Info{CPU: 8, Capacity: Capacity{64 * gib, 64 * gib, 512 * gib, 512 * gib, 512 * gib, 4 * gib, 30 * gib}},
+	}
+	f.s = New(db, f.host, DefaultConfig(), db.now)
 	return f
+}
+
+type fakeHost struct {
+	mu                            sync.Mutex
+	instances                     map[string]Instance
+	info                          Info
+	images                        []Image
+	probeErr, destroyErr, stopErr error
+}
+
+func (h *fakeHost) Inventory(context.Context) (Info, []Image, error) { return h.info, h.images, nil }
+
+func (h *fakeHost) Provision(ctx context.Context, b Sandbox) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.instances[b.ID] = Instance{ID: b.ID, Name: b.ID, Managed: true, State: Running}
+	return nil
+}
+
+func (h *fakeHost) Power(ctx context.Context, id string, on bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	i, ok := h.instances[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if on {
+		i.State = Running
+	} else {
+		if h.stopErr != nil {
+			return h.stopErr
+		}
+		i.State = Stopped
+	}
+	h.instances[id] = i
+	return nil
+}
+
+func (h *fakeHost) Probe(context.Context, string) error { return h.probeErr }
+
+func (h *fakeHost) Instances(context.Context) ([]Instance, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []Instance
+	for _, i := range h.instances {
+		out = append(out, i)
+	}
+	return out, nil
+}
+
+func (h *fakeHost) Destroy(ctx context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.destroyErr != nil {
+		return h.destroyErr
+	}
+	delete(h.instances, id)
+	return nil
 }
