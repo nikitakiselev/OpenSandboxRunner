@@ -25,6 +25,9 @@ type Handle interface {
 }
 
 type Host interface {
+	InstallFileHelper(context.Context, string) error
+	Upload(id, path string, src io.Reader) error
+	Download(id, path string, dst io.Writer) error
 	Run(context.Context, string, Process) (Handle, error)
 	Observe(context.Context, string, string) (Handle, error)
 	PruneTrees(context.Context, string) error

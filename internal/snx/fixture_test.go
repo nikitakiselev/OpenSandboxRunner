@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -44,6 +46,8 @@ func fixture(t *testing.T) *testFixture {
 }
 
 type fakeHost struct {
+	guestDir                      string
+	fileRoots                     map[string]*os.Root
 	refs, active                  map[string]string
 	exits                         map[string][]int
 	calls                         map[string]int
@@ -239,4 +243,49 @@ func (f *testFixture) reopen(t *testing.T) {
 	db.now = f.db.now
 	f.db, f.host.db = db, db
 	f.s = NewWithContext(t.Context(), db, f.host, f.s.cfg, db.now)
+}
+
+func (h *fakeHost) InstallFileHelper(ctx context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fileRoots == nil {
+		h.fileRoots = map[string]*os.Root{}
+	}
+	if h.fileRoots[id] != nil {
+		return nil
+	}
+	dir := h.guestDir
+	if dir == "" {
+		dir = h.t.TempDir()
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	h.t.Cleanup(func() { root.Close() })
+	h.fileRoots[id] = root
+	return root.Mkdir("tmp", 0755)
+}
+
+func (h *fakeHost) fileRoot(id string) *os.Root {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.fileRoots[id]
+}
+
+func (h *fakeHost) Upload(id, p string, src io.Reader) error {
+	return writeFile(h.fileRoot(id), p, src)
+}
+
+func (h *fakeHost) Download(id, p string, dst io.Writer) error {
+	root := h.fileRoot(id)
+	// Git scripts in gitFixture substitute the host temporary directory.
+	if h.guestDir != "" && strings.HasPrefix(p, "/workspace/") {
+		link, err := root.Readlink("workspace")
+		if err != nil {
+			return err
+		}
+		p = strings.TrimPrefix(link, h.guestDir) + strings.TrimPrefix(p, "/workspace")
+	}
+	return readFile(root, p, dst)
 }

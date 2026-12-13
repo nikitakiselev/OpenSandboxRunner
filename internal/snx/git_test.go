@@ -29,6 +29,7 @@ func gitFixtureWithHeadFailure(t *testing.T, failHead bool) (*Service, string, s
 	t.Helper()
 	f := fixture(t)
 	root, repo := t.TempDir(), t.TempDir()
+	f.host.guestDir = root
 	require.NoError(t, os.MkdirAll(root+"/var/lib/snx/trees/empty", 0755))
 	require.NoError(t, os.Symlink(root+"/var/lib/snx/trees/empty", root+"/workspace"))
 	replace := strings.NewReplacer("/var/lib/snx", root+"/var/lib/snx", "/.snx-", root+"/.snx-", "/workspace", root+"/workspace")

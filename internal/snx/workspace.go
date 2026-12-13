@@ -51,6 +51,9 @@ func (s *Service) bootstrap(ctx context.Context, id string) error {
 	if err := s.phase(ctx, id, "bootstrap", WorkspacePreparing, "", "", nil); err != nil {
 		return err
 	}
+	if err := s.host.InstallFileHelper(ctx, id); err != nil {
+		return s.phase(ctx, id, "bootstrap", WorkspaceFailed, "", "", err)
+	}
 	if err := s.workspaceCommand(ctx, id, "bootstrap", "/", "", bootstrapScript); err != nil {
 		return s.phase(ctx, id, "bootstrap", WorkspaceFailed, "", "", err)
 	}
@@ -252,7 +255,7 @@ func (s *Service) interruptWorkspace(ctx context.Context, tx *sql.Tx, id string,
  (o.phase='workspace-run' OR (o.phase='workspace' AND workspace.phase!='checkout'))))`, now, id, id); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase IN ('workspace','prepare','receive') OR (phase='workspace-run' AND ?))`, id, stopped)
+	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase IN ('workspace','prepare','receive') OR (phase IN ('workspace-run','upload') AND ?))`, id, stopped)
 	return err
 }
 
