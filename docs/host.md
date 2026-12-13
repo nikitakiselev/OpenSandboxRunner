@@ -346,32 +346,52 @@ curl --retry 3 --retry-connrefused --max-time 4 -fsS http://192.168.88.68:31998/
 incus list snx-net-a
 ```
 
-Подставьте фактический IPv4 `snx-net-a` и свои IP хоста, моста и LAN. Все попытки ниже из второго гостя
-должны завершиться `blocked`. Используйте для проверки LAN и портов хоста заведомо работающие службы.
-Порт `8080` повторно проверьте после запуска демона, пока гостевой контейнер ещё существует.
+Укажите адрес хоста и действующие TCP-службы на адресе моста, хоста и в LAN. Пример использует порт 22
+на мосту и хосте и порт 443 на роутере. Если эти службы отсутствуют, подставьте доступные с хоста адреса и порты.
+Проверка получает IPv4 соседа с `eth0`, сверяет ответы сервиса на этом адресе и через прокси, затем проверяет
+соединение с каждой службой с хоста. Продолжайте только при успехе всех этих проверок.
+Из `snx-net-b` ожидается таймаут для каждой цели. Отказ в соединении и ошибка маршрута прерывают проверку.
 
 ```bash
-peer=10.232.61.48
-incus exec snx-net-b -- python3 - "$peer" 10.232.61.1 192.168.88.68 192.168.88.1 <<'PY'
+check_snx_isolation() (
+    set -euo pipefail
+    host=192.168.88.68
+    services=(10.232.61.1:22 "$host:22" 192.168.88.1:443)
+    peer=$(incus query /1.0/instances/snx-net-a/state | jq -er '
+        first(.network.eth0.addresses[] | select(.family == "inet" and .scope == "global") | .address)')
+    test "$(incus exec snx-net-a -- curl --max-time 3 -fsS "http://$peer:8000/")" = snx-network-ok
+    test "$(curl --max-time 3 -fsS "http://$host:31998/")" = snx-network-ok
+    for target in "${services[@]}"; do
+        timeout 3 bash -c 'exec 3<>/dev/tcp/$1/$2' _ "${target%:*}" "${target##*:}"
+    done
+    if [[ -n ${1:-} ]]; then
+        curl --max-time 3 -fsS "http://$host:$1/api/v1/info" >/dev/null
+        services+=("$host:$1")
+    fi
+    incus exec snx-net-b -- python3 - "$peer:8000" "$host:31998" "${services[@]}" <<'PY'
 import concurrent.futures
 import socket
 import sys
 
-peer, bridge, host, router = sys.argv[1:]
-targets = [(peer, 8000), (bridge, 22), (host, 22), (host, 31998), (host, 8080), (router, 443)]
-
 def blocked(target):
+    host, port = target.split(':')
     try:
-        socket.create_connection(target, timeout=2).close()
-    except OSError as error:
-        print('blocked', target, error)
-        return True
-    print('FAIL', target)
-    return False
+        socket.create_connection((host, int(port)), timeout=2).close()
+    except TimeoutError:
+        print('blocked', target)
+        return
+    raise RuntimeError('unexpected connection to ' + target)
 
 with concurrent.futures.ThreadPoolExecutor() as pool:
-    assert all(list(pool.map(blocked, targets)))
+    list(pool.map(blocked, sys.argv[1:]))
 PY
+)
+check_snx_isolation
+```
+
+Проверьте флаг изоляции и квоту диска.
+
+```bash
 bridge -d link show master snxbr0
 incus config device set snx-net-b root size=2GiB
 incus query /1.0/storage-pools/snxpool/volumes/container/snx-net-b/state
@@ -433,7 +453,13 @@ go version -m /tmp/snx
 Система создаёт `/var/lib/snx` и назначает владельца `snx`. База SQLite находится в `state.db` этого каталога.
 Запасы хоста в JSON задаются в байтах. Значения примера оставляют 4 GiB RAM и 30 GiB диска хосту.
 Лимиты стенда по умолчанию составляют 4 CPU, 8 GiB RAM и 32 GiB диска. GPU выключена, TTL 24 часа.
-Повторите проверку `8080` с разрешённого MacBook и из `snx-net-b` по предыдущему шагу.
+С разрешённого MacBook проверьте `curl -fsS http://192.168.88.68:8080/api/v1/info`. На хосте в том же сеансе
+Bash вызовите функцию из раздела 6 с портом работающего API. Для всех целей ожидается `blocked`.
+
+```bash
+check_snx_isolation 8080
+```
+
 Затем удалите только временные ресурсы, созданные вами в этом руководстве. Проверьте fingerprint `snx-source`
 через `incus image info snx-source`, прежде чем удалять временный исходный образ.
 
@@ -542,8 +568,14 @@ curl -fsS "$BASE/api/v1/images" | jq
    Используйте `git_url` из текущего `sandbox_inspect` либо из `sandbox_create` для нового стенда.
 
 При смене LAN-интерфейса или подсети обновите `bridge.nft`, параметры сети Incus и `snx-bridge`.
-В окно обслуживания удалите только два прежних правила `iptables`, заменив в старом сценарии `-I FORWARD`
-на `-D FORWARD` в командах добавления из `permit`, с прежними аргументами и `-j ACCEPT`.
+В окно обслуживания сверьте `iptables -S FORWARD` с прежним сценарием. Удалите только два его разрешения,
+подставив прежние имена интерфейсов и прежнюю подсеть. Выполните команды удаления напрямую.
+
+```bash
+iptables -w 5 -D FORWARD -i snxbr0 -o wlp6s0 -s 10.232.61.0/24 -p tcp --dport 443 -j ACCEPT
+iptables -w 5 -D FORWARD -i wlp6s0 -o snxbr0 -d 10.232.61.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+```
+
 Примените новый сценарий и проверьте DHCP Incus, маршрут и изоляцию по разделам 3 и 6.
 
 Для обновления соберите и проверьте новый бинарник теми же командами. Дождитесь окончания команд, приёма Git
