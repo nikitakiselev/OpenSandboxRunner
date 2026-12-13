@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Command struct {
@@ -45,9 +47,21 @@ type Page struct {
 }
 
 type execProgress struct {
-	submitted chan struct{}
-	sealed    chan struct{}
-	drained   chan struct{}
+	submitted, drained chan struct{}
+	stdout, stderr     journalWriter
+}
+
+func newExecProgress(db *Store, eid string) *execProgress {
+	return &execProgress{
+		submitted: make(chan struct{}), drained: make(chan struct{}),
+		stdout: journalWriter{db: db, eid: eid, stream: "stdout"},
+		stderr: journalWriter{db: db, eid: eid, stream: "stderr"},
+	}
+}
+
+func (p *execProgress) seal() {
+	p.stdout.seal()
+	p.stderr.seal()
 }
 
 func (s *Service) Exec(ctx context.Context, id string, in Command) (Execution, error) {
@@ -61,7 +75,7 @@ func (s *Service) Exec(ctx context.Context, id string, in Command) (Execution, e
 		in.Env = map[string]string{}
 	}
 	e := Execution{ID: "exec-" + newToken(), SandboxID: id, Command: in.Command, State: ExecutionRunning, StartedAt: s.now().UTC()}
-	progress := &execProgress{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	progress := newExecProgress(s.db, e.ID)
 	s.activeExec.Store(e.ID, progress)
 	defer close(progress.submitted)
 	if err := s.reserveOperation(ctx, id, "exec", e.ID, &e); err != nil {
@@ -71,25 +85,32 @@ func (s *Service) Exec(ctx context.Context, id string, in Command) (Execution, e
 
 	ctx = s.daemon
 	p := Process{Argv: []string{"/bin/sh", "-c", in.Command}, Dir: in.Workdir, Env: in.Env,
-		Stdout: journalWriter{s.db, e.ID, "stdout", progress.sealed}, Stderr: journalWriter{s.db, e.ID, "stderr", progress.sealed}}
+		Stdout: &progress.stdout, Stderr: &progress.stderr}
 	h, err := s.host.Run(ctx, id, p)
 	if err != nil {
 		defer s.activeExec.Delete(e.ID)
 		defer close(progress.drained)
-		close(progress.sealed)
+		progress.seal()
 		e.State = ExecutionFailed
 		if errors.Is(err, errExecUncertain) {
 			e.State = ExecutionInterrupted
 		}
 		e.FinishedAt = new(s.now().UTC())
-		return e, s.finishExec(e.ID, e.State, nil, *e.FinishedAt)
+		journalErr := s.finishExec(e.ID, e.State, nil, *e.FinishedAt)
+		var failure *Fault
+		if e.State == ExecutionFailed && errors.As(err, &failure) && failure.Code == "incus_unavailable" {
+			f := fault(failure.Code, e.ID, errors.Join(err, journalErr))
+			f.Details["sandbox_id"] = id
+			return e, f
+		}
+		return e, journalErr
 	}
 	err = s.recordHandle(ctx, e.ID, h.ID())
 	// Even when persistence fails, drain and observe the accepted operation.
 	go func() {
 		defer s.activeExec.Delete(e.ID)
 		defer close(progress.drained)
-		s.waitExec(id, e.ID, h, progress.sealed)
+		s.waitExec(id, e.ID, h, progress)
 	}()
 	return e, err
 }
@@ -109,10 +130,10 @@ func (s *Service) recordHandle(ctx context.Context, eid, op string) error {
 	return tx.Commit()
 }
 
-func (s *Service) waitExec(id, eid string, h Handle, sealed chan struct{}) {
+func (s *Service) waitExec(id, eid string, h Handle, progress *execProgress) {
 	code, err := h.Wait()
-	if sealed != nil {
-		close(sealed)
+	if progress != nil {
+		progress.seal()
 	}
 	state := ExecutionCompleted
 	var exit *int
@@ -124,7 +145,7 @@ func (s *Service) waitExec(id, eid string, h Handle, sealed chan struct{}) {
 	default:
 		state = ExecutionInterrupted
 	}
-	if state == ExecutionInterrupted && sealed != nil && s.daemon.Err() == nil {
+	if state == ExecutionInterrupted && progress != nil && s.daemon.Err() == nil {
 		if err := s.observeExec(s.daemon, id, eid, h.ID()); err != nil {
 			slog.Error("observe execution", "id", eid, "error", err)
 		}
@@ -207,25 +228,60 @@ const outputLimit = 1 << 20
 type journalWriter struct {
 	db          *Store
 	eid, stream string
-	sealed      <-chan struct{}
+	mu          sync.Mutex
+	sealed      bool
+	pending     []byte
 }
 
 // Cursor 1 identifies the execution. Output cursors count bytes across
 // both pipes, so trimming the head never renumbers an existing event.
-func (w journalWriter) Write(b []byte) (int, error) {
-	n := 0
+func (w *journalWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sealed {
+		return 0, io.ErrClosedPipe
+	}
+	n := len(b)
+	if len(w.pending) > 0 {
+		b = append(w.pending, b...)
+		w.pending = nil
+	}
 	for len(b) > 0 {
 		size := min(len(b), 32<<10)
-		if err := w.appendChunk(b[:size]); err != nil {
-			return n, err
+		// A rune can straddle either a websocket write or a journal chunk.
+		// Keep only a possibly incomplete suffix, independently per pipe.
+		start := size - 1
+		for start > 0 && size-start < utf8.UTFMax && !utf8.RuneStart(b[start]) {
+			start--
 		}
-		n += size
+		if !utf8.FullRune(b[start:size]) {
+			size = start
+		}
+		if size == 0 {
+			w.pending = append([]byte(nil), b...)
+			break
+		}
+		if err := w.appendChunk(b[:size]); err != nil {
+			return max(0, n-len(b)), err
+		}
 		b = b[size:]
 	}
 	return n, nil
 }
 
-func (w journalWriter) appendChunk(b []byte) error {
+func (w *journalWriter) seal() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sealed = true
+	if len(w.pending) > 0 {
+		// Preserve malformed output and its byte cursor at end of stream.
+		if err := w.appendChunk(w.pending); err != nil {
+			slog.Error("flush execution output", "id", w.eid, "error", err)
+		}
+	}
+}
+
+func (w *journalWriter) appendChunk(b []byte) error {
 	tx, err := w.db.sql.Begin()
 	if err != nil {
 		return err
@@ -233,11 +289,6 @@ func (w journalWriter) appendChunk(b []byte) error {
 	defer tx.Rollback()
 	// BEGIN IMMEDIATE serializes this check and the write with terminal
 	// updates, including forced closure after a drain timeout.
-	select {
-	case <-w.sealed:
-		return io.ErrClosedPipe
-	default:
-	}
 	var cursor int64
 	err = tx.QueryRow(`SELECT coalesce((SELECT max(cursor) FROM chunks WHERE exec_id=?),1)
   FROM executions WHERE id=? AND state=?`, w.eid, w.eid, ExecutionRunning).Scan(&cursor)
@@ -306,8 +357,16 @@ func (s *Service) Execution(ctx context.Context, id, eid string, cursor int64) (
 		if event.Cursor-int64(len(event.Data)) > max(1, p.NextCursor) {
 			p.Truncated = true
 		}
-		p.Chunks = append(p.Chunks, event)
+		if p.Truncated && len(p.Chunks) == 0 {
+			// The byte retention limit can trim the middle of a rune.
+			for len(event.Data) > 0 && !utf8.RuneStart(event.Data[0]) {
+				event.Data = event.Data[1:]
+			}
+		}
 		p.NextCursor = event.Cursor
+		if event.Data != "" {
+			p.Chunks = append(p.Chunks, event)
+		}
 	}
 	return p, rows.Err()
 }

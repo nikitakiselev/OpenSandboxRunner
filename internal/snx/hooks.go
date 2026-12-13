@@ -39,7 +39,7 @@ func (s *Service) workspaceCommand(ctx context.Context, id, name, dir, sha, scri
 	if isHook {
 		eid = "hook-" + newToken()
 	}
-	progress := &execProgress{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	progress := newExecProgress(s.db, eid)
 	s.activeExec.Store(owner, progress)
 	defer s.activeExec.Delete(owner)
 	defer close(progress.drained)
@@ -55,7 +55,7 @@ func (s *Service) workspaceCommand(ctx context.Context, id, name, dir, sha, scri
 		}
 	}
 	p := Process{Dir: dir, Env: env, Argv: append([]string{"/bin/sh", "-ec", script, name}, args...),
-		Stdout: journalWriter{s.db, eid, "stdout", progress.sealed}, Stderr: journalWriter{s.db, eid, "stderr", progress.sealed}}
+		Stdout: &progress.stdout, Stderr: &progress.stderr}
 	h, err := s.host.Run(s.daemon, id, p)
 	close(progress.submitted)
 	uncertain := errors.Is(err, errExecUncertain)
@@ -70,7 +70,7 @@ func (s *Service) workspaceCommand(ctx context.Context, id, name, dir, sha, scri
 			code = &exit
 		}
 	}
-	close(progress.sealed)
+	progress.seal()
 	state := ExecutionCompleted
 	if uncertain {
 		state = ExecutionInterrupted

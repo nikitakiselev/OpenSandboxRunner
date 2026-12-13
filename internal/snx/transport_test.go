@@ -376,3 +376,67 @@ func TestTransportDisconnect(t *testing.T) {
 		return err == nil && page.Execution.ExitCode != nil && *page.Execution.ExitCode == 17
 	}, 3*time.Second, 10*time.Millisecond)
 }
+
+func TestExecIncusUnavailable(t *testing.T) {
+	f := fixture(t)
+	id := f.running(t)
+	host := NewIncusHost(f.s.cfg)
+	host.socket = t.TempDir() + "/missing.socket"
+	f.s.host = host
+	a := newTestTransport(t, f.s)
+	for _, sync := range []bool{true, false} {
+		for _, viaMCP := range []bool{false, true} {
+			var failure Fault
+			if viaMCP {
+				a.tool("sandbox_exec", object{"id": id, "command": "true", "sync": sync}, true, &failure)
+			} else {
+				require.NoError(t, json.Unmarshal(a.request("POST", "/sandboxes/"+id+"/exec", mustJSON(object{"command": "true", "sync": sync}), 503), &failure))
+			}
+			require.Equal(t, "incus_unavailable", failure.Code)
+			require.Contains(t, failure.Message, "missing.socket")
+			require.True(t, strings.HasPrefix(failure.ID, "exec-"))
+			page, err := f.s.Execution(t.Context(), id, failure.ID, 0)
+			require.NoError(t, err)
+			require.Equal(t, ExecutionFailed, page.Execution.State)
+			require.NotNil(t, page.Execution.FinishedAt)
+		}
+	}
+}
+
+func TestExecUTF8(t *testing.T) {
+	f := fixture(t)
+	id := f.running(t)
+	prefix := strings.Repeat("x", (32<<10)-1)
+	f.host.run = func(_ context.Context, p Process) (Handle, error) {
+		return fakeHandle{wait: func() (int, error) {
+			out, errText := "🧪", "тест"
+			for _, part := range []struct {
+				w    io.Writer
+				text string
+			}{
+				{p.Stdout, prefix + "€" + out[:1]}, {p.Stderr, errText[:1]}, {p.Stdout, out[1:3]},
+				{p.Stderr, errText[1:]}, {p.Stdout, out[3:]},
+			} {
+				if _, err := io.WriteString(part.w, part.text); err != nil {
+					return 0, err
+				}
+			}
+			return 0, nil
+		}}, nil
+	}
+	a := newTestTransport(t, f.s)
+	var page Page
+	a.tool("sandbox_exec", object{"id": id, "command": "test"}, false, &page)
+	var out, stderr strings.Builder
+	for _, c := range page.Chunks {
+		if c.Type == "stdout" {
+			out.WriteString(c.Data)
+		} else {
+			stderr.WriteString(c.Data)
+		}
+	}
+	require.True(t, strings.HasPrefix(out.String(), prefix))
+	require.Equal(t, "€🧪", strings.TrimPrefix(out.String(), prefix))
+	require.Equal(t, "тест", stderr.String())
+	require.EqualValues(t, 1+out.Len()+stderr.Len(), page.NextCursor)
+}

@@ -176,7 +176,7 @@
     "/sandboxes/{id}/exec": {
       "post": {
         "operationId": "sandbox_exec",
-        "summary": "Run a shell command inside the sandbox. Set sync=false to poll later.",
+        "summary": "Run a shell command inside the sandbox. Set sync=false to poll later. On a confirmed Incus connection failure the error id identifies the failed execution.",
         "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Command"}}}},
         "responses": {

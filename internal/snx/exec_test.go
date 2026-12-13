@@ -3,6 +3,7 @@ package snx
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -263,4 +264,30 @@ func TestRecoverObserverOnce(t *testing.T) {
 		return err == nil && p.Execution.ExitCode != nil && *p.Execution.ExitCode == 9
 	}, 3*time.Second, time.Millisecond)
 	require.EqualValues(t, 1, observers.Load())
+}
+
+func TestUTF8Truncation(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	f.host.run = func(_ context.Context, p Process) (Handle, error) {
+		return fakeHandle{wait: func() (int, error) {
+			if _, err := io.WriteString(p.Stdout, "€"); err != nil {
+				return 0, err
+			}
+			_, err := io.WriteString(p.Stdout, strings.Repeat("x", outputLimit-2))
+			return 0, err
+		}}, nil
+	}
+	page, err := f.s.execute(ctx, id, Command{Command: "test"}, nil)
+	require.NoError(t, err)
+	result := page.(Page)
+	require.True(t, result.Truncated)
+	require.EqualValues(t, outputLimit+2, result.NextCursor)
+	var n int
+	for _, chunk := range result.Chunks {
+		require.NotEmpty(t, chunk.Data)
+		require.Empty(t, strings.Trim(chunk.Data, "x"))
+		n += len(chunk.Data)
+	}
+	require.Equal(t, outputLimit-2, n)
 }

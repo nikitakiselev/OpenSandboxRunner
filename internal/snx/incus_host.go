@@ -17,14 +17,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type IncusHost struct{ cfg Config }
+type IncusHost struct {
+	cfg    Config
+	socket string
+}
 
-func NewIncusHost(c Config) *IncusHost { return &IncusHost{cfg: c} }
+func NewIncusHost(c Config) *IncusHost {
+	return &IncusHost{cfg: c, socket: "/var/lib/incus/unix.socket"}
+}
 
 var _ Host = (*IncusHost)(nil)
 
 func (h *IncusHost) connect(ctx context.Context) (incus.InstanceServer, error) {
-	return incus.ConnectIncusUnixWithContext(ctx, "/var/lib/incus/unix.socket", nil)
+	return incus.ConnectIncusUnixWithContext(ctx, h.socket, nil)
 }
 
 func (h *IncusHost) Inventory(ctx context.Context) (Info, []Image, error) {

@@ -40,13 +40,16 @@ func processResult(op api.Operation, waitErr error) (int, error) {
 func (h *IncusHost) Run(ctx context.Context, id string, p Process) (Handle, error) {
 	client, err := h.connect(ctx)
 	if err != nil {
-		return nil, err
+		return nil, hostError(id, err)
 	}
 	i, _, err := client.GetInstance(id)
 	if err != nil || !owned(i, id) {
 		client.Disconnect()
 		if err != nil {
-			return nil, err
+			if api.StatusErrorCheck(err, 400, 403, 404) {
+				return nil, err
+			}
+			return nil, hostError(id, err)
 		}
 		return nil, errors.New("instance ownership mismatch")
 	}
