@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare NVIDIA CDI when GPU is present
+ConditionPathExists=/dev/nvidiactl
+Before=docker.service
+[Service]
+Type=oneshot
+RuntimeDirectory=cdi
+RemainAfterExit=true
+ExecStart=/usr/bin/nvidia-ctk cdi generate --output=/run/cdi/nvidia.yaml
+[Install]
+WantedBy=docker.service

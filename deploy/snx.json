@@ -1,0 +1,18 @@
+{
+  "listen": "192.168.88.68:8080",
+  "pool": "snxpool",
+  "bridge": "snxbr0",
+  "profile": "snx",
+  "gpu_pci": "0000:03:00.0",
+  "port_min": 31100,
+  "port_max": 31999,
+  "keep_ram": 4294967296,
+  "keep_disk": 32212254720,
+  "defaults": {
+    "cpu": 4,
+    "ram": "8GiB",
+    "disk": "32GiB",
+    "gpu": false,
+    "ttl": "24h"
+  }
+}

@@ -48,12 +48,30 @@ func (s *Service) recordFailure(ctx context.Context, id string, state SandboxSta
 
 func (s *Service) Sweep(ctx context.Context) error { return s.reconcile(ctx, false) }
 
-// Recover is called once before admission. Only Sweep may run alongside requests.
-func (s *Service) Recover(ctx context.Context) error { return s.reconcile(ctx, true) }
+// ErrRecoveryBlocked means startup reconciliation could not finish globally.
+// Individual failures are recorded on their sandboxes and do not block admission.
+var ErrRecoveryBlocked = errors.New("startup recovery incomplete")
+
+// Recover runs before admission. Only Sweep may run alongside requests.
+func (s *Service) Recover(ctx context.Context) error {
+	if _, err := s.host.Instances(ctx); err != nil {
+		return errors.Join(ErrRecoveryBlocked, err)
+	}
+	err := s.reconcile(ctx, true)
+	if err != nil && !errors.Is(err, ErrRecoveryBlocked) {
+		if _, checkErr := s.host.Instances(ctx); checkErr != nil {
+			return errors.Join(ErrRecoveryBlocked, err, checkErr)
+		}
+	}
+	return err
+}
 
 func (s *Service) reconcile(ctx context.Context, startup bool) error {
 	items, err := s.List(ctx)
 	if err != nil {
+		if startup {
+			return errors.Join(ErrRecoveryBlocked, err)
+		}
 		return err
 	}
 	var result error
@@ -86,6 +104,10 @@ func (s *Service) reconcileOne(ctx context.Context, id string, startup bool) err
 		return nil
 	}
 	i, err := s.instance(ctx, id)
+	var f *Fault
+	if errors.As(err, &f) && f.Code == "incus_unavailable" {
+		return errors.Join(ErrRecoveryBlocked, err)
+	}
 	if err == nil && i == nil {
 		err = fault("not_found", id, fmt.Errorf("missing instance %s: %w", id, ErrNotFound))
 	}

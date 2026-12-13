@@ -7,23 +7,6 @@ import (
 	"time"
 )
 
-type Config struct {
-	Listen   string `json:"listen"`
-	Pool     string `json:"pool"`
-	Bridge   string `json:"bridge"`
-	Profile  string `json:"profile"`
-	GPUPCI   string `json:"gpu_pci"`
-	PortMin  int    `json:"port_min"`
-	PortMax  int    `json:"port_max"`
-	KeepRAM  int64  `json:"keep_ram"`
-	KeepDisk int64  `json:"keep_disk"`
-	Defaults Limits `json:"defaults"`
-}
-
-func DefaultConfig() Config {
-	return Config{PortMin: 31000, PortMax: 31999, KeepRAM: 4 << 30, KeepDisk: 30 << 30, Defaults: Limits{CPU: 4, RAM: "8GiB", Disk: "32GiB", TTL: "24h"}}
-}
-
 type Service struct {
 	api        func() *contract
 	daemon     context.Context

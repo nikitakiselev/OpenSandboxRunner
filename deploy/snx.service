@@ -1,0 +1,23 @@
+[Unit]
+Description=SNX disposable development sandboxes
+Wants=network-online.target
+Requires=snx-bridge.service incus.service
+After=network-online.target snx-bridge.service incus.service
+
+[Service]
+User=snx
+Group=snx
+SupplementaryGroups=incus-admin
+StateDirectory=snx
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/snx daemon
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=45s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

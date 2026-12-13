@@ -1,0 +1,8 @@
+[Unit]
+Description=SNX network policy
+After=nftables.service ufw.service
+Before=incus.service
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/local/sbin/snx-bridge

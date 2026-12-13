@@ -2,6 +2,7 @@ package snx
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -15,12 +16,12 @@ var errInvalidFile = errors.New("expected a regular file at a permitted guest pa
 
 func checkPath(p string, upload bool) error {
 	if !path.IsAbs(p) || p == "/" || path.Clean(p) != p || strings.ContainsRune(p, 0) {
-		return errors.New("absolute file path without traversal required")
+		return fmt.Errorf("absolute file path without traversal required: %w", errInvalidFile)
 	}
 	if upload {
 		for _, reserved := range []string{"/workspace", "/var/lib/snx", "/proc", "/sys", "/dev"} {
 			if p == reserved || strings.HasPrefix(p, reserved+"/") {
-				return errors.New("protected upload path")
+				return fmt.Errorf("protected upload path: %w", errInvalidFile)
 			}
 		}
 	}

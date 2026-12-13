@@ -1,0 +1,28 @@
+table inet snx
+flush table inet snx
+table inet snx {
+    chain owner {
+        iifname "lo" accept
+        iifname "wlp6s0" ip saddr 192.168.88.42 accept
+        drop
+    }
+    chain input {
+        type filter hook input priority -20; policy accept;
+        iifname "snxbr0" ip daddr { 255.255.255.255, 10.232.61.1 } udp sport 68 udp dport 67 accept
+        iifname "snxbr0" ip daddr 10.232.61.1 udp dport 53 accept
+        iifname "snxbr0" ip daddr 10.232.61.1 tcp dport 53 accept
+        iifname "snxbr0" drop
+        ip daddr 192.168.88.68 tcp dport { 8080, 31100-31999 } jump owner
+        ip daddr 192.168.88.68 udp dport 31100-31999 jump owner
+    }
+    chain forward {
+        type filter hook forward priority -20; policy accept;
+        iifname "snxbr0" oifname "snxbr0" drop
+        iifname "snxbr0" ct status dnat drop
+        iifname "snxbr0" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } drop
+        iifname "snxbr0" oifname "wlp6s0" ip saddr 10.232.61.0/24 tcp dport 443 ct direction original ct state new,established accept
+        iifname "snxbr0" drop
+        oifname "snxbr0" iifname "wlp6s0" ip daddr 10.232.61.0/24 ct direction reply ct state established,related accept
+        oifname "snxbr0" drop
+    }
+}

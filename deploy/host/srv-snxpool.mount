@@ -1,0 +1,7 @@
+[Unit]
+Description=SNX quota filesystem
+[Mount]
+What=/var/lib/snxpool.ext4
+Where=/srv/snxpool
+Type=ext4
+Options=loop,prjquota

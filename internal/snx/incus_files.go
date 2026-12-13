@@ -117,7 +117,7 @@ func FileMain(args []string, src io.Reader, dst io.Writer) error {
 
 func fileCommand(root *os.Root, args []string, src io.Reader, dst io.Writer) error {
 	if len(args) != 2 {
-		return errors.New("expected operation and file path")
+		return fmt.Errorf("expected operation and file path: %w", errInvalidFile)
 	}
 	switch args[0] {
 	case "upload":
@@ -128,7 +128,7 @@ func fileCommand(root *os.Root, args []string, src io.Reader, dst io.Writer) err
 		}
 		return binary.Write(dst, binary.BigEndian, uint32(0))
 	default:
-		return errors.New("unknown file operation")
+		return fmt.Errorf("unknown file operation: %w", errInvalidFile)
 	}
 }
 
