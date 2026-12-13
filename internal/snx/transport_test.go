@@ -173,9 +173,30 @@ func (h fileTransportHost) Download(id, p string, dst io.Writer) error {
 	return transfer(h, id, "download", p, nil, dst)
 }
 func (h fileTransportHost) Run(ctx context.Context, id string, p Process) (Handle, error) {
+	if h.run != nil {
+		return h.run(ctx, p)
+	}
 	return fakeHandle{wait: func() (int, error) {
 		return FileExitCode(fileCommand(h.fileRoot(id), p.Argv[1:], p.Stdin, p.Stdout)), nil
 	}}, nil
+}
+
+func TestTransportFilesLateFailure(t *testing.T) {
+	f := fixture(t)
+	id := f.running(t)
+	f.s.host = fileTransportHost{f.host}
+	f.host.run = func(_ context.Context, p Process) (Handle, error) {
+		return fakeHandle{wait: func() (int, error) {
+			// The helper fails after crossing the inline limit, before the final block.
+			_, err := blockWriter{p.Stdout}.Write(make([]byte, 65537))
+			return 17, err
+		}}, nil
+	}
+	a := newTestTransport(t, f.s)
+	var failure Fault
+	a.tool("sandbox_download", object{"id": id, "path": "/tmp/partial"}, true, &failure)
+	require.Equal(t, "incus_unavailable", failure.Code)
+	require.Contains(t, failure.Message, "snx-file download exit 17")
 }
 
 func TestTransportFiles(t *testing.T) {

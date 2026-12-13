@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
-	"io"
 	"net/http"
 	"net/url"
 
@@ -69,25 +67,27 @@ func (s *Service) inlineUpload(ctx context.Context, id, path string, data *strin
 	return s.fileLink("PUT", id, path), nil
 }
 
-type inlineBuffer struct{ data []byte }
+type inlineBuffer struct {
+	data      []byte
+	oversized bool
+}
 
 func (b *inlineBuffer) Write(p []byte) (int, error) {
 	n := min(len(p), inlineLimit-len(b.data))
 	b.data = append(b.data, p[:n]...)
 	if n != len(p) {
-		return n, io.ErrShortBuffer
+		b.oversized = true
 	}
-	return n, nil
+	return len(p), nil
 }
 
 func (s *Service) inlineDownload(id, path string) (any, error) {
 	var buf inlineBuffer
-	err := s.Download(id, path, &buf)
-	if errors.Is(err, io.ErrShortBuffer) {
-		return s.fileLink("GET", id, path), nil
-	}
-	if err != nil {
+	if err := s.Download(id, path, &buf); err != nil {
 		return nil, err
+	}
+	if buf.oversized {
+		return s.fileLink("GET", id, path), nil
 	}
 	return object{"data_base64": base64.StdEncoding.EncodeToString(buf.data)}, nil
 }
