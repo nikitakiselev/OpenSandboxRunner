@@ -19,7 +19,11 @@ func (s *Service) hook(ctx context.Context, id, name, sha, dir string) error {
 		return err
 	}
 	const script = `hook=/etc/snx/hooks/$0
-if [ -x "$hook" ]; then exec "$hook"; fi`
+if [ -f "$hook" ] && [ -x "$hook" ]; then exec "$hook"; fi
+if [ -e "$hook" ] || [ -L "$hook" ]; then
+ printf 'hook is not executable: %s\n' "$hook" >&2
+ exit 126
+fi`
 	if err := s.workspaceCommand(ctx, id, name, dir, sha, script); err != nil {
 		return s.phase(ctx, id, name, WorkspaceFailed, sha, "", err)
 	}

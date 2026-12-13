@@ -121,8 +121,16 @@ func (s *Service) resumeCheckout(ctx context.Context, id string, w Workspace) er
 		return err
 	}
 	if dir != "" {
-		const check = `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 44; fi
-test -d "$1" && test ! -L "$1"`
+		// test -e also fails on I/O errors. Require a successful listing
+		// of the parent before treating the prepared tree as pruned.
+		const check = `if [ -d "$1" ] && [ ! -L "$1" ]; then exit 0; fi
+parent=$(dirname "$1")
+test -d "$parent"
+test ! -L "$parent"
+entry=$(find "$parent" -mindepth 1 -maxdepth 1 -name "$(basename "$1")" -print)
+if [ -z "$entry" ]; then exit 44; fi
+printf 'cannot use prepared tree: %s\n' "$1" >&2
+exit 1`
 		err := s.workspaceCommand(ctx, id, "check-tree", "/", sha, check, dir)
 		if errors.Is(err, errTreeGone) {
 			dir = ""

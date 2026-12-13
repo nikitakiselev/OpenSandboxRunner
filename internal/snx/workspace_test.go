@@ -410,3 +410,54 @@ func TestRetryBeforePendingTreeMigration(t *testing.T) {
 	require.Equal(t, WorkspaceReady, b.Workspace.State)
 	require.Equal(t, 2, f.host.calls["checkout"])
 }
+
+// Exercise the actual shell checks against a private guest directory.
+func TestWorkspacePathChecks(t *testing.T) {
+	for _, name := range []string{"post-init", "check-tree"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, f := t.Context(), fixture(t)
+			id := f.running(t)
+			sha := strings.Repeat("a", 40)
+			root := t.TempDir()
+			if name == "post-init" {
+				require.NoError(t, os.WriteFile(root+"/post-init", []byte("#!/bin/sh\nexit 0\n"), 0644))
+			} else {
+				f.host.exits["activate"] = []int{1}
+				require.Error(t, f.prepare(t, id, sha))
+				require.NoError(t, os.Symlink("loop", root+"/loop"))
+			}
+			f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+				if p.Argv[3] != name {
+					return fakeHandle{wait: func() (int, error) { return 0, nil }}, nil
+				}
+				p.Argv[2] = strings.ReplaceAll(p.Argv[2], "/etc/snx/hooks", root)
+				if name == "check-tree" {
+					p.Argv[4] = root + "/loop/tree"
+				}
+				cmd := exec.CommandContext(ctx, p.Argv[0], p.Argv[1:]...)
+				cmd.Stderr = p.Stderr
+				return fakeHandle{wait: func() (int, error) {
+					err := cmd.Run()
+					var exit *exec.ExitError
+					if errors.As(err, &exit) {
+						return exit.ExitCode(), nil
+					}
+					return 0, err
+				}}, nil
+			}
+			if name == "post-init" {
+				require.ErrorContains(t, f.prepare(t, id, sha), "not executable")
+				require.NoError(t, os.Chmod(root+"/post-init", 0755))
+			} else {
+				b, err := f.s.Retry(ctx, id)
+				require.Error(t, err)
+				require.Equal(t, "activate", b.Workspace.Phase)
+				require.NoError(t, os.Remove(root+"/loop"))
+				require.NoError(t, os.Mkdir(root+"/loop", 0755))
+			}
+			b, err := f.s.Retry(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, WorkspaceReady, b.Workspace.State)
+		})
+	}
+}
