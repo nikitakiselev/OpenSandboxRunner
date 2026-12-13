@@ -4,5 +4,5 @@ nft -f /etc/snx/bridge.nft
 permit() {
     iptables -w 5 -C FORWARD "$@" -j ACCEPT 2>/dev/null || iptables -w 5 -I FORWARD "$@" -j ACCEPT
 }
-permit -i snxbr0 -o wlp6s0 -s 10.232.61.0/24 -p tcp --dport 443
-permit -i wlp6s0 -o snxbr0 -d 10.232.61.0/24 -m conntrack --ctstate ESTABLISHED,RELATED
+permit -i snxbr0 -o '@UPLINK@' -s '@SUBNET@' -p tcp --dport 443
+permit -i '@UPLINK@' -o snxbr0 -d '@SUBNET@' -m conntrack --ctstate ESTABLISHED,RELATED

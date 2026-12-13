@@ -1,6 +1,6 @@
 {
   "openapi": "3.1.0",
-  "info": {"title": "SNX", "version": "1.0.0"},
+  "info": {"title": "OpenSandboxRunner API", "version": "1.0.0"},
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "servers": [{"url": "/api/v1"}],
   "paths": {

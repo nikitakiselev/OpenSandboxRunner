@@ -1,8 +1,15 @@
-# SNX
+# OpenSandboxRunner
 
-Одноразовые стенды Incus на Linux для проверки локальных Git-коммитов. SNX управляет ресурсами,
-публикациями портов, рабочей копией и командами внутри каждого стенда.
+OpenSandboxRunner runs disposable Linux sandboxes for testing local Git commits.
+Its `snx` utility exposes an HTTP API and MCP tools for delivering code, running
+commands, publishing ports, and retrieving files.
 
-- [Настройка Ubuntu с нуля](docs/host.md) — сеть, квоты, образы, Docker и systemd.
-- [Первый стенд с MacBook](docs/host.md#первый-стенд-с-macbook) — MCP либо HTTP и `git push`.
-- Схема действующего HTTP API доступна на `http://<адрес-SNX>/openapi.json`.
+```bash
+bash -c 'installer=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/main/deploy/install.sh) && bash -c "$installer"'
+```
+
+- [Install on Ubuntu](docs/host.md)
+- [Uninstall](docs/uninstall.md)
+- [Agent skill](.agents/skills/snx-runner/SKILL.md)
+
+The running server serves its OpenAPI schema at `/openapi.json`.
