@@ -54,13 +54,20 @@ fi
 
 ```bash
 (
-    set -eu
+    set -euo pipefail
     umask 077
     img=/var/lib/snxpool.ext4
-    test ! -e "$img" && test ! -e /srv/snxpool
-    test ! -e /etc/systemd/system/srv-snxpool.mount
+    for dest in "$img" /srv/snxpool /etc/systemd/system/srv-snxpool.mount; do
+        if test -e "$dest" || test -L "$dest"; then
+            printf 'Already exists: %s\n' "$dest" >&2
+            exit 1
+        fi
+    done
     test "$(df -B1 --output=avail /var/lib | tail -1)" -gt $((200 * 1024**3))
     mkdir /srv/snxpool
+    set -o noclobber
+    : > "$img"
+    set +o noclobber
     fallocate -l 128G "$img"
     mkfs.ext4 -q -O project,quota -m 0 -E nodiscard,quotatype=prjquota "$img"
     install -m 644 deploy/host/srv-snxpool.mount /etc/systemd/system/srv-snxpool.mount
@@ -521,10 +528,19 @@ curl -fsS "$BASE/api/v1/images" | jq
 через `nft -c -f /etc/snx/bridge.nft` и примените через `/usr/local/sbin/snx-bridge`. Проверьте вход с нового IP.
 Прямой запуск сценария обновляет правила, пока Incus и стенды работают.
 
-Перед сменой IP хоста выгрузите результаты и завершите стенды с публикациями. Их назначения хранят прежний IP.
-Закрепите новый адрес, согласуйте `listen` в `/etc/snx/snx.json` и адрес в `/etc/snx/bridge.nft`, проверьте порты.
-Если меняете диапазон, сначала защитите новый диапазон в firewall. Примените правила до запуска SNX на новом IP,
-перезапустите `snx.service` и поменяйте MCP URL на MacBook. Для новых стендов берите `git_url` из `sandbox_create`.
+При смене IP хоста или диапазона портов выполните шаги в этом порядке.
+
+1. Выгрузите нужные результаты и приостановите новые запросы с MacBook. Остановите все стенды SNX
+   через `sandbox_stop` или `POST /api/v1/sandboxes/{id}/stop`. Проверьте, что контейнеры остановлены,
+   а их прокси больше не слушают старые порты. Сохраните параметры публикаций, которые надо восстановить.
+   Удалите прежние назначения через `sandbox_unpublish`, пока API работает. Они хранят исходный IP и порт.
+2. Выполните `systemctl stop snx.service` и проверьте через `ss -H -lnutp`, что старый сокет API и прокси SNX закрыты.
+   До этой проверки держите прежний адрес и диапазон под действующими правилами firewall.
+3. Закрепите новый адрес, согласуйте `listen` и диапазон в `/etc/snx/snx.json` с `/etc/snx/bridge.nft`.
+   Проверьте доступность портов и примените новые правила до запуска `snx.service`.
+4. Обновите на MacBook адрес MCP и URL Git. Снова запустите нужные стенды и создайте публикации на новом IP.
+   Используйте `git_url` из текущего `sandbox_inspect` либо из `sandbox_create` для нового стенда.
+
 При смене LAN-интерфейса или подсети обновите `bridge.nft`, параметры сети Incus и `snx-bridge`.
 В окно обслуживания удалите только два прежних правила `iptables`, заменив в старом сценарии `-I FORWARD`
 на `-D FORWARD` в командах добавления из `permit`, с прежними аргументами и `-j ACCEPT`.
@@ -532,20 +548,31 @@ curl -fsS "$BASE/api/v1/images" | jq
 
 Для обновления соберите и проверьте новый бинарник теми же командами. Дождитесь окончания команд, приёма Git
 и хуков. Остановите `snx.service`, чтобы сделать согласованную резервную копию `/var/lib/snx` вместе с файлами
-журнала SQLite, если они присутствуют. Скопируйте конфигурацию, unit и предыдущий бинарник в закрытый каталог.
+журнала SQLite, если они присутствуют. В резервной копии база и журнал лежат в `state`, рядом с конфигурацией,
+unit и предыдущим бинарником.
 Установите новый бинарник, загрузите unit при его изменении, проверьте его и запустите службу.
+Если копирование завершится ошибкой, исправьте причину и повторите обновление. Служба останется остановленной.
 
 ```bash
-systemctl stop snx.service
-backup=$(mktemp -d /var/backups/snx.XXXXXX)
-chmod 700 "$backup"
-cp -a /var/lib/snx /etc/snx/snx.json /usr/local/bin/snx /etc/systemd/system/snx.service "$backup"
-install -m 755 /tmp/snx /usr/local/bin/snx.new
-mv -T /usr/local/bin/snx.new /usr/local/bin/snx
-systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/snx.service
-systemctl start snx.service
-curl -fsS http://192.168.88.68:8080/api/v1/info | jq
+(
+    set -euo pipefail
+    systemctl stop snx.service
+    backup=$(mktemp -d /var/backups/snx.XXXXXX)
+    chmod 700 "$backup"
+    cp -a -- /var/lib/snx "$backup/state"
+    cp -a -- /etc/snx/snx.json "$backup/snx.json"
+    cp -a -- /usr/local/bin/snx "$backup/snx"
+    cp -a -- /etc/systemd/system/snx.service "$backup/snx.service"
+    printf 'Backup: %s\n' "$backup"
+    pending=$(mktemp /usr/local/bin/.snx.XXXXXX)
+    trap 'rm -f -- "$pending"' EXIT
+    install -m 755 /tmp/snx "$pending"
+    mv -T -- "$pending" /usr/local/bin/snx
+    systemctl daemon-reload
+    systemd-analyze verify /etc/systemd/system/snx.service
+    systemctl start snx.service
+    curl -fsS http://192.168.88.68:8080/api/v1/info | jq
+)
 ```
 
 Демон сверяет SQLite со стендами Incus перед приёмом операций. Для обновления образа соберите новую версию
