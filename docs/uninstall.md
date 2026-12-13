@@ -1,9 +1,9 @@
 # Uninstall OpenSandboxRunner
 
-Run this command on the server. It removes `snx`, its sandboxes, and its state.
+Run this command on the server to uninstall OpenSandboxRunner.
 
 ```bash
-bash -c 'uninstaller=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/main/deploy/uninstall.sh) && bash -c "$uninstaller"'
+bash -c 'uninstaller=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/refs/heads/main/deploy/uninstall.sh) && bash -c "$uninstaller"'
 ```
 
 Remove the `snx` entry from your MCP client.

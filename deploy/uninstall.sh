@@ -25,19 +25,8 @@ incus() {
     INCUS_PROJECT=default command incus --force-local "$@"
 }
 
-remove_forward() {
-    if iptables -w 5 -C FORWARD "$@" -j ACCEPT 2>/dev/null; then
-        iptables -w 5 -D FORWARD "$@" -j ACCEPT
-    fi
-}
-
-remove_runner() {
-    if test -f /etc/systemd/system/snx.service; then
-        systemctl disable --now snx.service
-    fi
-    rm -f -- /etc/systemd/system/incus.service.d/snx.conf
-    systemctl daemon-reload
-
+remove_sandboxes() {
+    local ids id alias
     ids=$(incus list --project default --format=json | jq -r '.[] | select(
         .config["user.snx.managed"] == "true" and .config["user.snx.id"] == .name and
         .expanded_devices.root.pool == "snxpool") | .name')
@@ -51,12 +40,52 @@ remove_runner() {
     if incus profile show snx >/dev/null 2>&1; then incus profile delete snx; fi
     if incus network show snxbr0 >/dev/null 2>&1; then incus network delete snxbr0; fi
     if incus storage show snxpool >/dev/null 2>&1; then incus storage delete snxpool; fi
+}
 
-    uplink=$(<"$plan/uplink")
-    subnet=$(python3 -c 'from ipaddress import ip_interface; import sys; print(ip_interface(sys.argv[1]).network)' "$(<"$plan/bridge-address")")
+remove_forward_rules() {
+    if ! command -v iptables >/dev/null; then return; fi
+    # Identify the two rules installed by snx-bridge without reading installer state.
+    python3 - <<'PY'
+import shlex
+import subprocess
+
+iptables = ["iptables", "-w", "5"]
+for line in subprocess.check_output(iptables + ["-S", "FORWARD"], text=True).splitlines():
+    rule = shlex.split(line)
+    args = rule[2:]
+    if rule[:2] != ["-A", "FORWARD"] or len(args) % 2:
+        continue
+    options = dict(zip(args[::2], args[1::2]))
+    if len(options) * 2 != len(args) or options.get("-j") != "ACCEPT":
+        continue
+    outbound = (
+        set(options) in ({"-s", "-i", "-o", "-p", "--dport", "-j"},
+                         {"-s", "-i", "-o", "-p", "-m", "--dport", "-j"})
+        and options["-i"] == "snxbr0" and options["-p"] == "tcp"
+        and options.get("-m", "tcp") == "tcp" and options["--dport"] == "443"
+    )
+    inbound = (
+        set(options) == {"-d", "-i", "-o", "-m", "--ctstate", "-j"}
+        and options["-o"] == "snxbr0" and options["-m"] == "conntrack"
+        and set(options["--ctstate"].split(",")) == {"ESTABLISHED", "RELATED"}
+    )
+    if outbound or inbound:
+        subprocess.run(iptables + ["-D", "FORWARD", *args], check=True)
+PY
+}
+
+remove_runner() {
+    if test -f /etc/systemd/system/snx.service; then
+        systemctl disable --now snx.service
+    fi
+    rm -f -- /etc/systemd/system/incus.service.d/snx.conf
+    systemctl daemon-reload
+
+    if command -v incus >/dev/null && systemctl cat incus.service >/dev/null 2>&1; then
+        remove_sandboxes
+    fi
     if test -f /etc/systemd/system/snx-bridge.service; then systemctl stop snx-bridge.service; fi
-    remove_forward -i snxbr0 -o "$uplink" -s "$subnet" -p tcp --dport 443
-    remove_forward -i "$uplink" -o snxbr0 -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED
+    remove_forward_rules
     if nft list table inet snx >/dev/null 2>&1; then nft delete table inet snx; fi
     if mountpoint -q /srv/snxpool; then systemctl stop srv-snxpool.mount; fi
     if test -d /srv/snxpool; then rmdir /srv/snxpool; fi
@@ -71,11 +100,12 @@ remove_runner() {
     systemctl daemon-reload
 }
 
-if [[ -d $plan ]]; then
-    remove_runner
-    printf 'OpenSandboxRunner removed.\n'
-elif [[ -e /etc/snx/snx.json || -e /etc/systemd/system/snx.service || -e /usr/local/bin/snx ]]; then
-    fail 'The existing installation is missing the installer state.'
-else
-    printf 'OpenSandboxRunner is already removed.\n'
-fi
+for path in /etc/snx /usr/local/bin/snx /usr/local/sbin/snx-bridge /var/lib/snx /var/lib/snxpool.ext4 \
+    /etc/systemd/system/{snx.service,snx-bridge.service,srv-snxpool.mount,incus.service.d/snx.conf}; do
+    if [[ -e $path || -L $path ]]; then
+        remove_runner
+        printf 'OpenSandboxRunner removed.\n'
+        exit
+    fi
+done
+printf 'OpenSandboxRunner is already removed.\n'
