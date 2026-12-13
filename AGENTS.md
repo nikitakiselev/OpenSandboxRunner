@@ -14,7 +14,8 @@ Run `go test -race ./...` on Linux for the full check.
 
 ## Documentation
 
-- Write documentation in English. Document one supported, copy-pasteable procedure and its actual prerequisites. Verify the exact command through its normal entry point before presenting it as working.
-- Keep machine-specific values out of the documentation, including IP addresses, usernames, interfaces, ports, and resource sizes. Let the software discover them and print any values the user needs.
-- Keep installation and removal logic in the scripts. Document the command to run and avoid duplicating its steps or inventory of resources.
-- Refer to the live OpenAPI schema and MCP tool descriptions for API details. Link to maintained upstream documentation for third-party tools. Avoid copying details that can change independently of this repository.
+- Write docs in plain English. Use short sentences and familiar words. Use technical terms when they make the meaning clear.
+- Give one command users can copy and run. Say what they need to run it. Test the exact command the way users will run it before calling it supported.
+- Leave out values that differ from one server to another. Let the tool find those values and print them when users need them.
+- Keep setup and removal steps in the scripts. In the docs, give the command to run. Skip lists that repeat what the script does.
+- Point readers to the live OpenAPI schema and MCP tool descriptions for API details. Link to the official docs for other tools. Keep details that change out of this guide.
