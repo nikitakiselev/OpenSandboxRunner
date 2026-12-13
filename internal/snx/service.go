@@ -25,6 +25,7 @@ func DefaultConfig() Config {
 }
 
 type Service struct {
+	api        func() *contract
 	daemon     context.Context
 	activeExec sync.Map // execution ID -> *execProgress
 	portMu     sync.Mutex
@@ -40,7 +41,9 @@ func New(db *Store, h Host, c Config, now func() time.Time) *Service {
 }
 
 func NewWithContext(ctx context.Context, db *Store, h Host, c Config, now func() time.Time) *Service {
-	return &Service{daemon: ctx, db: db, host: h, cfg: c, now: now, portLocks: map[string]*portLock{}}
+	s := &Service{daemon: ctx, db: db, host: h, cfg: c, now: now, portLocks: map[string]*portLock{}}
+	s.api = sync.OnceValue(func() *contract { return compileContract(s.cfg.Defaults) })
+	return s
 }
 
 func hostError(id string, err error) error {

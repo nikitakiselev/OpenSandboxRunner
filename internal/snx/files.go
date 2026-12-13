@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var errInvalidFile = errors.New("expected a regular file at a permitted guest path")
+
 func checkPath(p string, upload bool) error {
 	if !path.IsAbs(p) || p == "/" || path.Clean(p) != p || strings.ContainsRune(p, 0) {
 		return errors.New("absolute file path without traversal required")
@@ -119,7 +121,7 @@ func readFile(root *os.Root, p string, dst io.Writer) error {
 		}
 		p = path.Join(link, p[len("/workspace"):])
 		if !strings.HasPrefix(p, "/var/lib/snx/trees/") {
-			return errors.New("invalid workspace link")
+			return errInvalidFile
 		}
 	}
 	f, err := root.OpenFile(p[1:], os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
@@ -132,7 +134,7 @@ func readFile(root *os.Root, p string, dst io.Writer) error {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("regular file required")
+		return errInvalidFile
 	}
 	_, err = io.Copy(dst, f)
 	return err

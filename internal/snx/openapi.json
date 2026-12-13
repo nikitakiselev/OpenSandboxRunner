@@ -1,0 +1,578 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "SNX", "version": "1.0.0"},
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "servers": [{"url": "/api/v1"}],
+  "paths": {
+    "/info": {
+      "get": {
+        "operationId": "runner_info",
+        "summary": "Show host capacity in bytes, defaults and sandbox count.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Info"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/images": {
+      "get": {
+        "operationId": "image_list",
+        "summary": "List local container images and publication metadata.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Image"}}},
+                  "required": ["items"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes": {
+      "post": {
+        "operationId": "sandbox_create",
+        "summary": "Create a sandbox from a local image alias or fingerprint.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Create"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sandbox"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "get": {
+        "operationId": "sandbox_list",
+        "summary": "List sandboxes and expiry times.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Sandbox"}}},
+                  "required": ["items"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}": {
+      "get": {
+        "operationId": "sandbox_inspect",
+        "summary": "Inspect sandbox, Git URL, checkout status, hooks and ports.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sandbox"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "delete": {
+        "operationId": "sandbox_remove",
+        "summary": "Delete the sandbox and all its data.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ack"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/start": {
+      "post": {
+        "operationId": "sandbox_start",
+        "summary": "Start a stopped sandbox.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ack"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/stop": {
+      "post": {
+        "operationId": "sandbox_stop",
+        "summary": "Stop a sandbox and retain its data and ports.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ack"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/ttl": {
+      "patch": {
+        "operationId": "sandbox_set_ttl",
+        "summary": "Reset expiry from now or disable with zero.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ttl": {
+                    "oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "const": 0}],
+                    "description": "Duration from now, e.g. 24h. Zero disables expiry."
+                  }
+                },
+                "required": ["ttl"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sandbox"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/retry": {
+      "post": {
+        "operationId": "sandbox_retry",
+        "summary": "Retry a failed workspace phase.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sandbox"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/exec": {
+      "post": {
+        "operationId": "sandbox_exec",
+        "summary": "Run a shell command inside the sandbox. Set sync=false to poll later.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Command"}}}},
+        "responses": {
+          "200": {
+            "description": "With sync=true each NDJSON line is an Event, ending with exit. With sync=false returns JSON immediately.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/Execution"}},
+              "application/x-ndjson": {"schema": {"$ref": "#/components/schemas/Event"}}
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/executions/{exec_id}": {
+      "get": {
+        "operationId": "sandbox_execution",
+        "summary": "Read execution or hook output after cursor.",
+        "parameters": [
+          {"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true},
+          {"name": "exec_id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true},
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {"type": "integer", "minimum": 0, "default": 0},
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Page"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/ports": {
+      "get": {
+        "operationId": "sandbox_ports",
+        "summary": "List published and reserved ports.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Port"}}},
+                  "required": ["items"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "post": {
+        "operationId": "sandbox_publish",
+        "summary": "Publish a port on the runner LAN address.",
+        "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Publish"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Port"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/ports/{port_id}": {
+      "delete": {
+        "operationId": "sandbox_unpublish",
+        "summary": "Remove a publication.",
+        "parameters": [
+          {"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true},
+          {"name": "port_id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ack"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/files": {
+      "put": {
+        "operationId": "sandbox_upload",
+        "summary": "Write a file at an absolute guest path.",
+        "parameters": [
+          {"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true},
+          {
+            "name": "path",
+            "in": "query",
+            "schema": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ack"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "get": {
+        "operationId": "sandbox_download",
+        "summary": "Read a file at an absolute guest path.",
+        "parameters": [
+          {"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true},
+          {
+            "name": "path",
+            "in": "query",
+            "schema": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "Error": {
+        "description": "400 invalid argument, 404 missing resource, 409 conflict, 503 Incus unavailable, 500 internal error.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Fault"}}}
+      }
+    },
+    "schemas": {
+      "Fault": {
+        "type": "object",
+        "properties": {
+          "code": {"type": "string", "minLength": 1},
+          "message": {"type": "string"},
+          "details": {
+            "type": "object",
+            "properties": {
+              "requested": {"$ref": "#/components/schemas/Resources"},
+              "available": {"$ref": "#/components/schemas/Resources"}
+            }
+          },
+          "id": {"type": "string", "minLength": 1}
+        },
+        "required": ["code", "message", "details"],
+        "additionalProperties": false
+      },
+      "Resources": {
+        "type": "object",
+        "properties": {"ram": {"type": "integer"}, "disk": {"type": "integer"}, "gpu": {"type": "boolean"}}
+      },
+      "Capacity": {
+        "type": "object",
+        "properties": {
+          "ram_total": {"type": "integer"},
+          "ram_free": {"type": "integer"},
+          "pool_total": {"type": "integer"},
+          "pool_free": {"type": "integer"},
+          "host_free": {"type": "integer"},
+          "keep_ram": {"type": "integer"},
+          "keep_disk": {"type": "integer"}
+        },
+        "required": ["ram_total", "ram_free", "pool_total", "pool_free", "host_free", "keep_ram", "keep_disk"],
+        "additionalProperties": false
+      },
+      "Info": {
+        "type": "object",
+        "properties": {
+          "capacity": {"$ref": "#/components/schemas/Capacity"},
+          "cpu": {"type": "integer"},
+          "gpus": {"type": "array", "items": {"type": "string"}},
+          "defaults": {
+            "type": "object",
+            "properties": {
+              "cpu": {"type": "integer", "minimum": 1},
+              "ram": {"type": "string", "minLength": 1},
+              "disk": {"type": "string", "minLength": 1},
+              "gpu": {"type": "boolean"},
+              "ttl": {"type": "string", "minLength": 1}
+            },
+            "required": ["cpu", "ram", "disk", "gpu", "ttl"],
+            "additionalProperties": false
+          },
+          "version": {"type": "string", "minLength": 1},
+          "count": {"type": "integer"}
+        },
+        "required": ["capacity", "cpu", "gpus", "defaults", "version", "count"],
+        "additionalProperties": false
+      },
+      "Image": {
+        "type": "object",
+        "properties": {
+          "aliases": {"type": "array", "items": {"type": "string"}},
+          "fingerprint": {"type": "string", "minLength": 1},
+          "properties": {"type": "object", "additionalProperties": {"type": "string"}}
+        },
+        "required": ["aliases", "fingerprint", "properties"],
+        "additionalProperties": false
+      },
+      "Publish": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+          "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "host_port": {"type": "integer", "minimum": 0, "maximum": 65535, "default": 0}
+        },
+        "required": ["protocol", "port"],
+        "additionalProperties": false
+      },
+      "Port": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+          "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "host_port": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "id": {"type": "string", "minLength": 1},
+          "host": {"type": "string", "minLength": 1},
+          "state": {"type": "string", "enum": ["active", "reserved", "adding", "removing"]}
+        },
+        "required": ["protocol", "port", "host_port", "id", "host", "state"],
+        "additionalProperties": false
+      },
+      "Workspace": {
+        "type": "object",
+        "properties": {
+          "hooks": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "description": "Hook name to execution ID for sandbox_execution."
+          },
+          "state": {"type": "string", "enum": ["empty", "preparing", "initializing", "ready", "failed"]},
+          "requested_sha": {"type": "string", "pattern": "^([0-9a-f]{40})?$"},
+          "active_sha": {"type": "string", "pattern": "^([0-9a-f]{40})?$"},
+          "phase": {
+            "type": "string",
+            "enum": ["", "bootstrap", "post-create", "checkout", "post-checkout", "verify", "activate", "post-init"]
+          },
+          "updated_at": {"type": "string", "format": "date-time"},
+          "error": {"type": "string"}
+        },
+        "required": ["hooks", "state", "requested_sha", "active_sha", "phase", "updated_at"],
+        "additionalProperties": false
+      },
+      "Sandbox": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "name": {"type": "string", "minLength": 1},
+          "template": {"type": "string", "minLength": 1},
+          "fingerprint": {"type": "string", "minLength": 1},
+          "cpu": {"type": "integer", "minimum": 1},
+          "ram": {"type": "string", "minLength": 1},
+          "disk": {"type": "string", "minLength": 1},
+          "gpu": {"type": "boolean"},
+          "ttl": {"type": "string", "minLength": 1},
+          "state": {
+            "type": "string",
+            "enum": ["creating", "running", "stopping", "stopped", "starting", "deleting", "failed"]
+          },
+          "workspace": {"$ref": "#/components/schemas/Workspace"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "expires_at": {"type": ["string", "null"], "format": "date-time"},
+          "error": {"type": "string"},
+          "git_url": {"type": "string"},
+          "ports": {"type": "array", "items": {"$ref": "#/components/schemas/Port"}}
+        },
+        "required": [
+          "id",
+          "name",
+          "template",
+          "fingerprint",
+          "cpu",
+          "ram",
+          "disk",
+          "gpu",
+          "ttl",
+          "state",
+          "workspace",
+          "created_at",
+          "expires_at",
+          "git_url",
+          "ports"
+        ],
+        "additionalProperties": false
+      },
+      "Create": {
+        "type": "object",
+        "properties": {
+          "template": {"type": "string", "minLength": 1},
+          "name": {"type": "string", "minLength": 1},
+          "cpu": {"type": "integer", "minimum": 1, "default": 4},
+          "ram": {"type": "string", "minLength": 1, "default": "8GiB"},
+          "disk": {"type": "string", "minLength": 1, "default": "32GiB"},
+          "gpu": {"type": "boolean", "default": false},
+          "ttl": {
+            "oneOf": [{"type": "string", "minLength": 1}, {"type": "integer", "const": 0}],
+            "description": "Duration from now, e.g. 24h. Zero disables expiry.",
+            "default": "24h"
+          },
+          "publish": {"type": "array", "items": {"$ref": "#/components/schemas/Publish"}, "default": []}
+        },
+        "required": ["template"],
+        "additionalProperties": false
+      },
+      "Command": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string", "minLength": 1},
+          "workdir": {"type": "string", "minLength": 1, "default": "/workspace"},
+          "env": {"type": "object", "additionalProperties": {"type": "string"}, "default": {}},
+          "sync": {"type": "boolean", "default": true}
+        },
+        "required": ["command"],
+        "additionalProperties": false
+      },
+      "ExecutionState": {"type": "string", "enum": ["running", "completed", "failed", "interrupted"]},
+      "Execution": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "sandbox_id": {"type": "string", "minLength": 1},
+          "command": {"type": "string", "minLength": 1},
+          "state": {"$ref": "#/components/schemas/ExecutionState"},
+          "exit_code": {"type": "integer"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "finished_at": {"type": "string", "format": "date-time"}
+        },
+        "required": ["id", "sandbox_id", "command", "state", "started_at"],
+        "additionalProperties": false
+      },
+      "Event": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "enum": ["id", "stdout", "stderr", "exit"]},
+          "id": {"type": "string", "minLength": 1},
+          "cursor": {"type": "integer"},
+          "data": {"type": "string"},
+          "state": {"$ref": "#/components/schemas/ExecutionState"},
+          "exit_code": {"type": "integer"},
+          "truncated": {"type": "boolean"}
+        },
+        "required": ["type", "cursor"],
+        "additionalProperties": false
+      },
+      "Page": {
+        "type": "object",
+        "properties": {
+          "execution": {"$ref": "#/components/schemas/Execution"},
+          "chunks": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}},
+          "next_cursor": {"type": "integer"},
+          "truncated": {"type": "boolean"}
+        },
+        "required": ["execution", "chunks", "next_cursor", "truncated"],
+        "additionalProperties": false
+      },
+      "Ack": {
+        "type": "object",
+        "properties": {"id": {"type": "string", "minLength": 1}},
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "InlineData": {
+        "type": "object",
+        "properties": {"data_base64": {"type": "string", "contentEncoding": "base64"}},
+        "required": ["data_base64"],
+        "additionalProperties": false
+      },
+      "UploadLink": {
+        "type": "object",
+        "properties": {"method": {"const": "PUT", "type": "string"}, "url": {"type": "string", "format": "uri"}},
+        "required": ["method", "url"],
+        "additionalProperties": false
+      },
+      "DownloadLink": {
+        "type": "object",
+        "properties": {"method": {"const": "GET", "type": "string"}, "url": {"type": "string", "format": "uri"}},
+        "required": ["method", "url"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

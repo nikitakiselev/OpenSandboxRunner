@@ -1,0 +1,357 @@
+package snx
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/stretchr/testify/require"
+)
+
+type testTransport struct {
+	t       *testing.T
+	server  *httptest.Server
+	session *mcp.ClientSession
+	outputs map[string]*jsonschema.Schema
+}
+
+func newTestTransport(t *testing.T, s *Service) *testTransport {
+	t.Helper()
+	server := httptest.NewServer(s.Handler())
+	t.Cleanup(server.Close)
+	session := testMCP(t, server.URL)
+	tools, err := session.ListTools(t.Context(), nil)
+	require.NoError(t, err)
+	outputs := map[string]*jsonschema.Schema{}
+	for _, tool := range tools.Tools {
+		c := jsonschema.NewCompiler()
+		require.NoError(t, c.AddResource("urn:test", tool.OutputSchema))
+		outputs[tool.Name], err = c.Compile("urn:test")
+		require.NoError(t, err)
+	}
+	return &testTransport{t, server, session, outputs}
+}
+
+func (a *testTransport) request(method, path string, data []byte, status int) []byte {
+	t := a.t
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, a.server.URL+"/api/v1"+path, bytes.NewReader(data))
+	require.NoError(t, err)
+	resp, err := a.server.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, status, resp.StatusCode, string(raw))
+	return raw
+}
+
+func (a *testTransport) tool(name string, args object, isError bool, dst any) {
+	t := a.t
+	t.Helper()
+	res, err := a.session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
+	require.NoError(t, err)
+	require.Equal(t, isError, res.IsError, "%v", res.StructuredContent)
+	data, err := json.Marshal(res.StructuredContent)
+	require.NoError(t, err)
+	require.JSONEq(t, string(data), res.Content[0].(*mcp.TextContent).Text)
+	if !isError {
+		require.NoError(t, a.outputs[name].Validate(res.StructuredContent), name)
+	}
+	require.NoError(t, json.Unmarshal(data, dst))
+}
+
+func TestTransport(t *testing.T) {
+	f := fixture(t)
+	id := f.running(t)
+	const command = "printf out; printf err >&2; exit 17"
+	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		c := exec.CommandContext(ctx, p.Argv[0], p.Argv[1:]...)
+		c.Stdout, c.Stderr = p.Stdout, p.Stderr
+		if err := c.Start(); err != nil {
+			return nil, err
+		}
+		return fakeHandle{wait: func() (int, error) {
+			err := c.Wait()
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return exit.ExitCode(), nil
+			}
+			return 0, err
+		}}, nil
+	}
+	a := newTestTransport(t, f.s)
+	path := "/sandboxes/" + id
+	for _, viaMCP := range []bool{false, true} {
+		var fault Fault
+		if viaMCP {
+			a.tool("sandbox_create", object{}, true, &fault)
+		} else {
+			require.NoError(t, json.Unmarshal(a.request("POST", "/sandboxes", []byte("{}"), 400), &fault))
+		}
+		require.Equal(t, "invalid_argument", fault.Code)
+		require.Contains(t, fault.Message, "template")
+		require.NotNil(t, fault.Details)
+
+		var result Execution
+		var chunks []Event
+		if viaMCP {
+			var page Page
+			a.tool("sandbox_exec", object{"id": id, "command": command}, false, &page)
+			result, chunks = page.Execution, page.Chunks
+		} else {
+			data := a.request("POST", path+"/exec", mustJSON(object{"command": command}), 200)
+			for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+				var event Event
+				require.NoError(t, json.Unmarshal(line, &event))
+				chunks = append(chunks, event)
+			}
+			require.Equal(t, "id", chunks[0].Type)
+			last := chunks[len(chunks)-1]
+			require.Equal(t, "exit", last.Type)
+			result.ID, result.ExitCode = chunks[0].ID, last.ExitCode
+		}
+		require.NotEmpty(t, result.ID)
+		require.NotNil(t, result.ExitCode)
+		require.Equal(t, 17, *result.ExitCode)
+		var stdout, stderr string
+		for _, c := range chunks {
+			switch c.Type {
+			case "stdout":
+				stdout += c.Data
+			case "stderr":
+				stderr += c.Data
+			}
+		}
+		require.Equal(t, "out", stdout)
+		require.Equal(t, "err", stderr)
+
+		var started Execution
+		if viaMCP {
+			a.tool("sandbox_exec", object{"id": id, "command": command, "sync": false}, false, &started)
+		} else {
+			require.NoError(t, json.Unmarshal(a.request("POST", path+"/exec", mustJSON(object{"command": command, "sync": false}), 200), &started))
+		}
+		require.Equal(t, ExecutionRunning, started.State)
+		require.NotEmpty(t, started.ID)
+		require.Eventually(t, func() bool {
+			page, err := f.s.Execution(t.Context(), id, started.ID, 0)
+			return err == nil && page.Execution.State == ExecutionCompleted
+		}, 3*time.Second, 10*time.Millisecond)
+		var page Page
+		if viaMCP {
+			a.tool("sandbox_execution", object{"id": id, "exec_id": started.ID}, false, &page)
+		} else {
+			require.NoError(t, json.Unmarshal(a.request("GET", path+"/executions/"+started.ID+"?cursor=0", nil, 200), &page))
+		}
+		require.Equal(t, 17, *page.Execution.ExitCode)
+		require.Len(t, page.Chunks, 2)
+		require.NotZero(t, page.NextCursor)
+	}
+}
+
+// Exercise the guest framing and helper status, including failures before the first block.
+type fileTransportHost struct{ *fakeHost }
+
+func (h fileTransportHost) Upload(id, p string, src io.Reader) error {
+	return transfer(h, id, "upload", p, src, nil)
+}
+func (h fileTransportHost) Download(id, p string, dst io.Writer) error {
+	return transfer(h, id, "download", p, nil, dst)
+}
+func (h fileTransportHost) Run(ctx context.Context, id string, p Process) (Handle, error) {
+	return fakeHandle{wait: func() (int, error) {
+		return FileExitCode(fileCommand(h.fileRoot(id), p.Argv[1:], p.Stdin, p.Stdout)), nil
+	}}, nil
+}
+
+func TestTransportFiles(t *testing.T) {
+	f := fixture(t)
+	id := f.running(t)
+	f.s.host = fileTransportHost{f.host}
+	a := newTestTransport(t, f.s)
+	path := "/tmp/report +?&.bin"
+	endpoint := "/sandboxes/" + id + "/files?path=" + url.QueryEscape(path)
+	inline := bytes.Repeat([]byte{0, 255}, 32768)
+	large := append(bytes.Clone(inline), 42)
+	args := object{"id": id, "path": path}
+	var link struct{ Method, URL string }
+	for _, data := range [][]byte{nil, large} {
+		if data != nil {
+			args["data_base64"] = base64.StdEncoding.EncodeToString(data)
+		}
+		a.tool("sandbox_upload", args, false, &link)
+		require.Equal(t, "PUT", link.Method)
+		require.Equal(t, "http://"+f.s.cfg.Listen+"/api/v1"+endpoint, link.URL)
+	}
+	for _, data := range [][]byte{{}, inline} {
+		args["data_base64"] = base64.StdEncoding.EncodeToString(data)
+		var ack object
+		a.tool("sandbox_upload", args, false, &ack)
+		require.Equal(t, id, ack["id"])
+		require.Equal(t, data, a.request("GET", endpoint, nil, 200))
+		delete(args, "data_base64")
+		var payload object
+		a.tool("sandbox_download", args, false, &payload)
+		require.Equal(t, base64.StdEncoding.EncodeToString(data), payload["data_base64"])
+	}
+	a.request("PUT", endpoint, large, 200)
+	a.tool("sandbox_download", args, false, &link)
+	require.Equal(t, "GET", link.Method)
+	require.Contains(t, link.URL, "path=")
+	require.Equal(t, "http://"+f.s.cfg.Listen+"/api/v1"+endpoint, link.URL)
+	require.Equal(t, large, a.request("GET", endpoint, nil, 200))
+	a.request("GET", "/sandboxes/"+id+"/files?path=/tmp/missing", nil, 404)
+	a.request("PUT", "/sandboxes/"+id+"/files?path=/workspace/a", nil, 400)
+	a.request("GET", "/sandboxes/"+id+"/files?path=/tmp", nil, 400)
+	a.request("PUT", "/sandboxes/"+id+"/files?path=/missing/dir/a", []byte("x"), 404)
+	var failure Fault
+	a.tool("sandbox_download", object{"id": id, "path": "/tmp/missing"}, true, &failure)
+	require.Equal(t, "not_found", failure.Code)
+	require.Contains(t, failure.Message, "/tmp/missing")
+}
+
+func TestTransportLifecycle(t *testing.T) {
+	f := fixture(t)
+	cfg := f.s.cfg
+	cfg.Defaults = Limits{CPU: 2, RAM: "2GiB", Disk: "3GiB", GPU: true, TTL: "2h"}
+	cfg.GPUPCI = "test-gpu"
+	f.host.info.GPUs = []string{cfg.GPUPCI}
+	s := NewWithContext(t.Context(), f.db, f.host, cfg, f.s.now)
+	a := newTestTransport(t, s)
+	tools, err := a.session.ListTools(t.Context(), nil)
+	require.NoError(t, err)
+	var spec object
+	resp, err := a.server.Client().Get(a.server.URL + "/openapi.json")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&spec))
+	create := spec["components"].(object)["schemas"].(object)["Create"].(object)
+	for _, tool := range tools.Tools {
+		if tool.Name == "sandbox_create" {
+			require.JSONEq(t, string(mustJSON(testResolve(t, spec, create))), string(mustJSON(tool.InputSchema)))
+		}
+	}
+	var defaults object
+	require.NoError(t, json.Unmarshal(mustJSON(cfg.Defaults), &defaults))
+	for k, v := range defaults {
+		require.Equal(t, v, create["properties"].(object)[k].(object)["default"])
+	}
+	var info Info
+	a.tool("runner_info", object{}, false, &info)
+	require.Equal(t, cfg.Defaults, info.Defaults)
+	var list object
+	a.tool("image_list", object{}, false, &list)
+	var box sandboxResult
+	a.tool("sandbox_create", object{"template": "ubuntu-base", "publish": []object{{"port": 8000, "protocol": "tcp"}}}, false, &box)
+	require.Equal(t, cfg.Defaults, box.Limits)
+	require.Len(t, box.Ports, 1)
+	require.NotEmpty(t, box.GitURL)
+	id := object{"id": box.ID}
+	a.tool("sandbox_list", object{}, false, &list)
+	require.Len(t, list["items"], 1)
+	a.tool("sandbox_inspect", id, false, &box)
+	a.tool("sandbox_ports", id, false, &list)
+	require.Len(t, list["items"], 1)
+	var ack object
+	a.tool("sandbox_unpublish", object{"id": box.ID, "port_id": box.Ports[0].ID}, false, &ack)
+	var port Port
+	a.tool("sandbox_publish", object{"id": box.ID, "name": "web", "port": 8000, "protocol": "tcp"}, false, &port)
+	require.Equal(t, "web", port.Name)
+	a.tool("sandbox_set_ttl", object{"id": box.ID, "ttl": 0}, false, &box)
+	require.Nil(t, box.ExpiresAt)
+	var failure Fault
+	a.tool("sandbox_retry", id, true, &failure)
+	require.Equal(t, "conflict", failure.Code)
+	for _, action := range []string{"stop", "start", "remove"} {
+		a.tool("sandbox_"+action, id, false, &ack)
+		require.Equal(t, box.ID, ack["id"])
+	}
+	a.request("GET", "/sandboxes/"+box.ID, nil, 404)
+}
+
+func TestTransportErrors(t *testing.T) {
+	f := fixture(t)
+	a := newTestTransport(t, f.s)
+	for _, input := range []string{`{"ram":"9999GiB","template":"ubuntu-base"}`, `{"gpu":true,"template":"ubuntu-base"}`} {
+		var httpFault, mcpFault Fault
+		require.NoError(t, json.Unmarshal(a.request("POST", "/sandboxes", []byte(input), 409), &httpFault))
+		var args object
+		require.NoError(t, json.Unmarshal([]byte(input), &args))
+		a.tool("sandbox_create", args, true, &mcpFault)
+		require.Equal(t, "insufficient_resources", httpFault.Code)
+		require.Equal(t, httpFault.Code, mcpFault.Code)
+		require.Equal(t, httpFault.Details, mcpFault.Details)
+		require.Contains(t, httpFault.Details, "requested")
+		require.Contains(t, httpFault.Details, "available")
+	}
+	f.host.probeErr = errors.New("probe failed")
+	a.request("POST", "/sandboxes", []byte(`{"template":"ubuntu-base"}`), 503)
+	f.host.probeErr = os.ErrNotExist
+	a.request("POST", "/sandboxes", []byte(`{"template":"ubuntu-base"}`), 503)
+	a.request("POST", "/sandboxes/test/exec", []byte(`{"id":"other","command":"echo"}`), 400)
+	a.request("GET", "/sandboxes/test/executions/a?cursor=bad", nil, 400)
+	a.request("GET", "/sandboxes/test/executions/a?cursor=0&cursor=1", nil, 400)
+	a.request("POST", "/sandboxes", []byte(`{"template":"ubuntu-base","unknown":1}`), 400)
+}
+
+func TestTransportGit(t *testing.T) {
+	s, gitURL, repo := gitFixture(t)
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	suffix := strings.Split(gitURL, "/git/")[1]
+	_, err := clientGit(t, repo, "push", server.URL+"/git/"+suffix, "HEAD:refs/heads/main")
+	require.NoError(t, err)
+	sha, err := clientGit(t, repo, "rev-parse", "HEAD")
+	require.NoError(t, err)
+	waitReady(t, s, strings.TrimSuffix(suffix, ".git"), sha)
+}
+
+func TestTransportDisconnect(t *testing.T) {
+	f := fixture(t)
+	id := f.running(t)
+	release := make(chan struct{})
+	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		return fakeHandle{wait: func() (int, error) {
+			select {
+			case <-release:
+				return 17, nil
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}}, nil
+	}
+	server := httptest.NewServer(f.s.Handler())
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/api/v1/sandboxes/"+id+"/exec", strings.NewReader(`{"command":"wait"}`))
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, "application/x-ndjson", resp.Header.Get("Content-Type"))
+	var first Event
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&first))
+	require.Equal(t, "id", first.Type)
+	cancel()
+	require.NoError(t, resp.Body.Close())
+	close(release)
+	require.Eventually(t, func() bool {
+		page, err := f.s.Execution(t.Context(), id, first.ID, 0)
+		return err == nil && page.Execution.ExitCode != nil && *page.Execution.ExitCode == 17
+	}, 3*time.Second, 10*time.Millisecond)
+}

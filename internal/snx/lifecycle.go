@@ -32,7 +32,10 @@ func checkHardware(b Sandbox, info Info, c Config) error {
 		return fault("invalid_request", b.ID, fmt.Errorf("cpu must be between 1 and %d", info.CPU))
 	}
 	if b.GPU && (c.GPUPCI == "" || !slices.Contains(info.GPUs, c.GPUPCI)) {
-		return fault("insufficient_resources", b.ID, fmt.Errorf("GPU %q unavailable: %w", c.GPUPCI, ErrResources))
+		f := fault("insufficient_resources", b.ID, fmt.Errorf("GPU %q unavailable: %w", c.GPUPCI, ErrResources))
+		f.Details["requested"] = map[string]bool{"gpu": true}
+		f.Details["available"] = map[string]bool{"gpu": false}
+		return f
 	}
 	return nil
 }

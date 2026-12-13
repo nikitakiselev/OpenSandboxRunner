@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/lxc/incus/client"
+	"golang.org/x/sys/unix"
 )
 
 const helperPath = "/var/lib/snx/snx-file"
@@ -83,6 +84,27 @@ func (r *blockReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+const (
+	fileInvalid = 64
+	fileMissing = 66
+)
+
+// FileExitCode is the snx-file helper's process status. Only a confirmed
+// guest exit can classify a missing path (a missing Incus socket cannot).
+func FileExitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, os.ErrNotExist):
+		return fileMissing
+	case errors.Is(err, errInvalidFile), errors.Is(err, unix.EISDIR), errors.Is(err, unix.ENOTDIR),
+		errors.Is(err, unix.ELOOP), errors.Is(err, unix.EXDEV), errors.Is(err, unix.ENAMETOOLONG):
+		return fileInvalid
+	default:
+		return 1
+	}
+}
+
 // FileMain runs inside the guest when invoked as snx-file.
 func FileMain(args []string, src io.Reader, dst io.Writer) error {
 	root, err := os.OpenRoot("/")
@@ -139,7 +161,14 @@ func transfer(host Host, id, op, p string, src io.Reader, dst io.Writer) error {
 			err = errors.Join(errExecUncertain, err)
 		}
 		if err == nil && code != 0 {
-			err = fmt.Errorf("snx-file %s exit %d", op, code)
+			switch code {
+			case fileMissing:
+				err = fault("not_found", id, fmt.Errorf("%s %q: %w", op, p, os.ErrNotExist))
+			case fileInvalid:
+				err = fault("invalid_request", id, fmt.Errorf("%s %q: %w", op, p, errInvalidFile))
+			default:
+				err = fmt.Errorf("snx-file %s exit %d", op, code)
+			}
 		}
 		if op == "upload" {
 			r.Close()
