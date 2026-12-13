@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/nikitakiselev/OpenSandboxRunner/compare/v0.1.0...v0.2.0) (2026-12-13)
+
+
+### Features
+
+* update installed amd64 runners in place ([7a4ef3b](https://github.com/nikitakiselev/OpenSandboxRunner/commit/7a4ef3b844ad361fb2f6e2e44dfd1cd22d6a316d))
+
+
+### Bug fixes
+
+* install the latest published runner binary ([8cfcf49](https://github.com/nikitakiselev/OpenSandboxRunner/commit/8cfcf4914c37661e77e4f6d62913f7c676e7c128))
+
 ## 0.1.0 (2026-12-13)
 
 
