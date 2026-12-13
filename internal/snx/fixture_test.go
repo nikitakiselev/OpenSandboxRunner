@@ -14,6 +14,7 @@ import (
 )
 
 type testFixture struct {
+	path string
 	s    *Service
 	host *fakeHost
 	db   *Store
@@ -22,10 +23,11 @@ type testFixture struct {
 
 func fixture(t *testing.T) *testFixture {
 	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "snx.db"))
+	path := filepath.Join(t.TempDir(), "snx.db")
+	db, err := Open(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	f := &testFixture{db: db, now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
+	f := &testFixture{path: path, db: db, now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
 	db.now = func() time.Time { return f.now }
 	f.host = &fakeHost{t: t, db: db, lost: make(chan struct{}),
 		instances: map[string]Instance{},
@@ -188,4 +190,17 @@ func (h *fakeHost) lose() {
 		var n int
 		return h.db.sql.QueryRow("SELECT count(*) FROM executions WHERE state='interrupted'").Scan(&n) == nil && n > 0
 	}, 3*time.Second, time.Millisecond)
+}
+
+func (f *testFixture) advance(d time.Duration) { f.now = f.now.Add(d) }
+
+func (f *testFixture) reopen(t *testing.T) {
+	t.Helper()
+	require.NoError(t, f.db.Close())
+	db, err := Open(f.path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	db.now = f.db.now
+	f.db, f.host.db = db, db
+	f.s = NewWithContext(t.Context(), db, f.host, f.s.cfg, db.now)
 }

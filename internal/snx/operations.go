@@ -110,6 +110,11 @@ func (s *Service) interruptStopped(ctx context.Context, id string) error {
 		case <-time.After(10 * time.Second):
 		}
 	}
+	return s.markInterrupted(ctx, id)
+}
+
+// Deletion has already allowed a grace period before power-off.
+func (s *Service) markInterrupted(ctx context.Context, id string) error {
 	tx, err := s.db.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err

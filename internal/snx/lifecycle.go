@@ -136,21 +136,7 @@ func (s *Service) rollbackCreate(ctx context.Context, id string, cause error) er
 	if err := s.transition(ctx, id, Creating, Deleting, cause.Error()); err != nil {
 		return errors.Join(cause, err)
 	}
-	if err := s.host.Destroy(ctx, id); err != nil {
-		return errors.Join(cause, err)
-	}
-	tx, err := s.db.sql.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.Join(cause, err)
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "INSERT INTO retired_ids(id) VALUES(?)", id); err == nil {
-		_, err = tx.ExecContext(ctx, "DELETE FROM sandboxes WHERE id=? AND state=?", id, Deleting)
-	}
-	if err == nil {
-		err = tx.Commit()
-	}
-	return errors.Join(cause, err)
+	return errors.Join(cause, s.cleanup(ctx, id))
 }
 
 func (s *Service) transition(ctx context.Context, id string, from, to SandboxState, msg string) error {
@@ -169,6 +155,9 @@ func (s *Service) Stop(ctx context.Context, id string) error {
 	unlock := s.lockPorts(id)
 	defer unlock()
 	b, err := s.Inspect(ctx, id)
+	if err == nil && s.expired(b) {
+		return fault("expired", id, ErrExpired)
+	}
 	if err != nil || b.State == Stopped {
 		return err
 	}
@@ -202,6 +191,9 @@ func (s *Service) Start(ctx context.Context, id string) error {
 	unlock := s.lockPorts(id)
 	defer unlock()
 	b, err := s.Inspect(ctx, id)
+	if err == nil && s.expired(b) {
+		return fault("expired", id, ErrExpired)
+	}
 	if err != nil || b.State == Running {
 		return err
 	}
@@ -217,6 +209,9 @@ func (s *Service) Start(ctx context.Context, id string) error {
 	}
 	if err = s.reconcilePorts(ctx, id); err != nil {
 		return err
+	}
+	if s.expired(b) {
+		return fault("expired", id, ErrExpired)
 	}
 	if err = s.db.Reserve(ctx, Reservation{ID: id}, info.Capacity); err != nil {
 		return err
@@ -235,14 +230,22 @@ func (s *Service) Start(ctx context.Context, id string) error {
 	if err == nil {
 		return nil
 	}
+	return s.rollbackStart(ctx, b, err)
+}
+
+func (s *Service) rollbackStart(ctx context.Context, b Sandbox, cause error) error {
+	id := b.ID
+	failure := hostError(id, cause)
 	if stopErr := s.host.Power(ctx, b, false); stopErr != nil {
-		cleanupErr := errors.Join(hostError(id, stopErr), s.detachPorts(ctx, id))
-		return errors.Join(hostError(id, err), cleanupErr, s.transition(ctx, id, Starting, Failed, cleanupErr.Error()))
+		return s.recordFailure(ctx, id, Failed, errors.Join(failure, hostError(id, stopErr), s.detachPorts(ctx, id)))
 	}
 	if stopErr := s.stopPorts(ctx, id); stopErr != nil {
-		return errors.Join(hostError(id, err), stopErr, s.transition(ctx, id, Starting, Failed, stopErr.Error()))
+		return s.recordFailure(ctx, id, Failed, errors.Join(failure, stopErr))
 	}
-	return errors.Join(hostError(id, err), s.db.Stopped(id))
+	if err := s.db.Stopped(id); err != nil {
+		return errors.Join(failure, err)
+	}
+	return s.recordFailure(ctx, id, Stopped, failure)
 }
 
 const sandboxSelect = `SELECT s.id,s.name,s.fingerprint,s.config,s.state,s.created_at,s.expires_at,s.error,
