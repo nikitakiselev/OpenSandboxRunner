@@ -81,7 +81,7 @@ func (s *Service) serveGit(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("git response", "id", id, "error", err)
 	}
 	if post {
-		if err := s.deliver(id, owner, release, false); err != nil {
+		if err := s.deliver(s.daemon, id, owner, release, false); err != nil {
 			slog.Error("git delivery", "id", id, "error", err)
 		}
 	}

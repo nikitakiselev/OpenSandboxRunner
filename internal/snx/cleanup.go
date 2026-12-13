@@ -54,7 +54,7 @@ func (s *Service) Remove(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.removeLocked(ctx, b)
+	return s.removeLocked(context.WithoutCancel(ctx), b)
 }
 
 func (s *Service) removeLocked(ctx context.Context, b Sandbox) error {
@@ -63,7 +63,7 @@ func (s *Service) removeLocked(ctx context.Context, b Sandbox) error {
 			return err
 		}
 	}
-	return s.cleanup(context.WithoutCancel(ctx), b.ID)
+	return s.cleanup(ctx, b.ID)
 }
 
 // The deletion marker excludes new operations. Never hold a SQLite transaction
@@ -127,6 +127,8 @@ func (s *Service) grace(ctx context.Context, id string) error {
 			return err
 		}
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-timeout.C:
 			return nil
 		case <-s.daemon.Done():

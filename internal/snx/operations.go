@@ -108,6 +108,8 @@ func (s *Service) interruptStopped(ctx context.Context, id string) error {
 	if progress != nil {
 		select {
 		case <-progress.drained:
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-s.daemon.Done():
 		case <-time.After(10 * time.Second):
 		}

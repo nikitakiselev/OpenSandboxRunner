@@ -230,6 +230,11 @@ func (s *Service) Retry(ctx context.Context, id string) (Sandbox, error) {
 }
 
 func (s *Service) recoverWorkspace(ctx context.Context, id string) error {
+	// A different sandbox may have blocked the previous startup pass.
+	// Its retry must leave this daemon's delivery alone, even between steps.
+	if _, live := s.deliveries.Load(id); live {
+		return nil
+	}
 	tx, err := s.db.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -274,7 +279,7 @@ func (s *Service) startDelivery(ctx context.Context, id string) error {
 		return err
 	}
 	release := func() { s.releaseOperation(id, owner) }
-	return s.deliver(id, owner, release, true)
+	return s.deliver(ctx, id, owner, release, true)
 }
 
 // A possibly running workspace step or command keeps its reservation
@@ -287,23 +292,28 @@ func (s *Service) recoverDelivery(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.deliver(id, owner, release, true)
+	return s.deliver(ctx, id, owner, release, true)
 }
 
 // Journal the new SHA synchronously. Hand off this exact claim to the
 // worker; releasing and reacquiring would let commands observe a stale tree.
-func (s *Service) deliver(id, owner string, release func(), recovering bool) error {
-	ctx := context.WithValue(s.daemon, workspaceOwner{}, owner)
+func (s *Service) deliver(ctx context.Context, id, owner string, release func(), recovering bool) error {
+	ctx = context.WithValue(ctx, workspaceOwner{}, owner)
 	work, err := s.planDelivery(ctx, id, owner, recovering)
 	if err != nil && !recovering {
-		work = func() error { return s.retryReceive(ctx, id, owner, err) }
+		work = func(worker context.Context) error { return s.retryReceive(worker, id, owner, err) }
 	} else if err != nil || work == nil {
 		release()
 		return err
 	}
+	s.deliveries.Store(id, owner)
 	go func() {
+		defer s.deliveries.CompareAndDelete(id, owner)
 		defer release()
-		if err := work(); err != nil {
+		// Startup probes are bounded by the attempt. Only the worker lives
+		// past it, including a post-init resumed after an atomic rename.
+		worker := context.WithValue(s.daemon, workspaceOwner{}, owner)
+		if err := work(worker); err != nil {
 			slog.Error("workspace preparation", "id", id, "error", err)
 		}
 	}()
@@ -335,15 +345,15 @@ func (s *Service) retryReceive(ctx context.Context, id, owner string, cause erro
 			continue
 		}
 		if work != nil {
-			return work()
+			return work(ctx)
 		}
 		return nil
 	}
 }
 
-func (s *Service) planDelivery(ctx context.Context, id, owner string, recovering bool) (func() error, error) {
+func (s *Service) planDelivery(ctx context.Context, id, owner string, recovering bool) (func(context.Context) error, error) {
 	b, err := s.Inspect(ctx, id)
-	var work func() error
+	var work func(context.Context) error
 	if err == nil && b.GitURL != "" {
 		work, err = s.pendingDelivery(ctx, id, owner, b.Workspace, recovering)
 	}
@@ -353,7 +363,7 @@ func (s *Service) planDelivery(ctx context.Context, id, owner string, recovering
 	return work, err
 }
 
-func (s *Service) pendingDelivery(ctx context.Context, id, owner string, w Workspace, recovering bool) (func() error, error) {
+func (s *Service) pendingDelivery(ctx context.Context, id, owner string, w Workspace, recovering bool) (func(context.Context) error, error) {
 	sha, err := s.head(ctx, id)
 	if err != nil {
 		return nil, err
@@ -385,12 +395,12 @@ fi`)
 	if err = s.phase(ctx, id, "checkout", WorkspacePreparing, sha, "", nil); err != nil {
 		return nil, err
 	}
-	return func() error { return s.prepare(ctx, id, sha, owner) }, nil
+	return func(ctx context.Context) error { return s.prepare(ctx, id, sha, owner) }, nil
 }
 
 // Crash between atomic rename and the SQLite transition. post-init cannot
 // have been submitted before its phase was journaled.
-func (s *Service) finishActivation(ctx context.Context, id, owner, active string) (func() error, error) {
+func (s *Service) finishActivation(ctx context.Context, id, owner, active string) (func(context.Context) error, error) {
 	var initialized bool
 	if err := s.db.sql.QueryRowContext(ctx, "SELECT init_ok FROM workspace WHERE id=?", id).Scan(&initialized); err != nil {
 		return nil, err
@@ -401,7 +411,7 @@ func (s *Service) finishActivation(ctx context.Context, id, owner, active string
 	if err := s.phase(ctx, id, "post-init", WorkspaceInitializing, active, "", nil); err != nil {
 		return nil, err
 	}
-	return func() error {
+	return func(ctx context.Context) error {
 		if err := s.beginPrepare(ctx, id, owner); err != nil {
 			return err
 		}

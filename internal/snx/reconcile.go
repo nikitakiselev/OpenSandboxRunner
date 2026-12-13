@@ -58,6 +58,9 @@ func (s *Service) Recover(ctx context.Context) error {
 		return errors.Join(ErrRecoveryBlocked, err)
 	}
 	err := s.reconcile(ctx, true)
+	if ctx.Err() != nil {
+		return errors.Join(ErrRecoveryBlocked, err, ctx.Err())
+	}
 	if err != nil && !errors.Is(err, ErrRecoveryBlocked) {
 		if _, checkErr := s.host.Instances(ctx); checkErr != nil {
 			return errors.Join(ErrRecoveryBlocked, err, checkErr)
@@ -76,6 +79,9 @@ func (s *Service) reconcile(ctx context.Context, startup bool) error {
 	}
 	var result error
 	for _, b := range items {
+		if ctx.Err() != nil {
+			return errors.Join(result, ctx.Err())
+		}
 		if !startup && b.State != Deleting && !s.expired(b) {
 			continue
 		}
@@ -113,6 +119,9 @@ func (s *Service) reconcileOne(ctx context.Context, id string, startup bool) err
 	}
 	if err == nil {
 		err = s.recoverOwned(ctx, b, i.State)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil && b.State == Starting && i.State == Running {
 			return s.rollbackStart(ctx, b, err)
 		}
@@ -180,5 +189,5 @@ func (s *Service) recoverCommand(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.observeExec(s.daemon, id, owner, op)
+	return s.observeExec(ctx, id, owner, op)
 }

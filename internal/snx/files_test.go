@@ -42,6 +42,10 @@ func TestUploadLink(t *testing.T) {
 	require.Len(t, entries, 2)
 }
 
+type readFunc func([]byte) (int, error)
+
+func (read readFunc) Read(b []byte) (int, error) { return read(b) }
+
 func TestLinkSwap(t *testing.T) {
 	root := uploadRoot(t)
 	require.NoError(t, root.Mkdir("tmp/in", 0755))
@@ -49,10 +53,21 @@ func TestLinkSwap(t *testing.T) {
 	require.NoError(t, err)
 	defer dir.Close()
 	fd := int(dir.Fd())
+	// Move the real directory into place, then swap back after the
+	// destination has been opened but before writing its first byte.
+	swap := func() error { return unix.Renameat2(fd, "in", fd, "out", unix.RENAME_EXCHANGE) }
+	require.NoError(t, swap())
+	require.NoError(t, writeFile(root, "/tmp/out/x", readFunc(func(b []byte) (int, error) {
+		require.NoError(t, swap())
+		return copy(b, "safe"), io.EOF
+	})))
+	data, err := root.ReadFile("tmp/in/x")
+	require.NoError(t, err)
+	require.Equal(t, "safe", string(data))
 	done := make(chan error, 1)
 	go func() {
 		for range 100 {
-			if err := unix.Renameat2(fd, "in", fd, "out", unix.RENAME_EXCHANGE); err != nil {
+			if err := swap(); err != nil {
 				done <- err
 				return
 			}

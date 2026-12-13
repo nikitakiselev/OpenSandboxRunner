@@ -369,3 +369,81 @@ func TestGitRetryReceive(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverLiveDelivery(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	sha := strings.Repeat("a", 40)
+	entered, finish := make(chan struct{}), make(chan struct{})
+	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		switch p.Argv[3] {
+		case "head":
+			fmt.Fprintln(p.Stdout, sha)
+		case "post-init":
+			return fakeHandle{wait: func() (int, error) {
+				close(entered)
+				select {
+				case <-finish:
+					return 0, nil
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			}}, nil
+		}
+		return fakeHandle{wait: func() (int, error) { return 0, nil }}, nil
+	}
+	attempt, cancel := context.WithCancel(ctx)
+	require.NoError(t, f.s.Recover(attempt))
+	cancel()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("delivery did not survive end of recovery attempt")
+	}
+	err := f.s.Recover(ctx)
+	b, inspectErr := f.s.Inspect(ctx, id)
+	close(finish)
+	require.NoError(t, err)
+	require.NoError(t, inspectErr)
+	require.Equal(t, WorkspaceInitializing, b.Workspace.State)
+	waitReady(t, f.s, id, sha)
+	var count int
+	require.NoError(t, f.db.sql.QueryRow("SELECT count(*) FROM executions WHERE command='post-init' AND exit_code=0").Scan(&count))
+	require.Equal(t, 1, count)
+	_, err = f.s.Retry(ctx, id)
+	require.Error(t, err)
+}
+
+func TestRecoverProbeTimeout(t *testing.T) {
+	for _, step := range []string{"head", "active"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, f := t.Context(), fixture(t)
+			id := f.running(t)
+			attempt, cancel := context.WithCancel(ctx)
+			defer cancel()
+			f.host.run = func(probe context.Context, p Process) (Handle, error) {
+				return fakeHandle{wait: func() (int, error) {
+					if p.Argv[3] == step {
+						cancel()
+						select {
+						case <-probe.Done():
+							return 0, probe.Err()
+						default:
+							t.Fatal("probe ignored recovery cancellation")
+						}
+					}
+					return 0, nil
+				}}, nil
+			}
+			require.ErrorIs(t, f.s.Recover(attempt), ErrRecoveryBlocked)
+			b, err := f.s.Inspect(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, Running, b.State)
+			f.host.run = nil
+			sha := strings.Repeat("a", 40)
+			f.host.refs[id] = sha
+			require.NoError(t, f.s.Recover(ctx))
+			waitReady(t, f.s, id, sha)
+		})
+	}
+}

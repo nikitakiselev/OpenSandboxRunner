@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,11 +32,13 @@ func TestLostObserver(t *testing.T) {
 func TestLateResult(t *testing.T) {
 	ctx, f := t.Context(), fixture(t)
 	id := f.running(t)
+	var waits atomic.Int32
 	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
 		require.Equal(t, []string{"/bin/sh", "-c", "exit 17"}, p.Argv)
 		require.Equal(t, "/workspace", p.Dir)
 		require.Empty(t, p.Env)
 		return fakeHandle{wait: func() (int, error) {
+			waits.Add(1)
 			_, err := p.Stdout.Write([]byte(strings.Repeat("x", 2<<20)))
 			return 17, err
 		}}, nil
@@ -62,6 +65,7 @@ func TestLateResult(t *testing.T) {
 		n += len(c.Data)
 	}
 	require.Equal(t, 1<<20, n)
+	require.EqualValues(t, 1, waits.Load())
 }
 
 func TestClaim(t *testing.T) {
@@ -226,4 +230,37 @@ func TestLostStreamSealsJournal(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, page.Chunks)
 	require.True(t, page.Truncated)
+}
+
+func TestRecoverObserverOnce(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	e := Execution{ID: "exec-orphan", State: ExecutionRunning, StartedAt: f.now, Command: "test"}
+	require.NoError(t, f.s.reserveOperation(ctx, id, "exec", e.ID, &e))
+	require.NoError(t, f.s.recordHandle(ctx, e.ID, "op-1"))
+	ready := make(chan struct{})
+	var observers atomic.Int32
+	f.host.observe = func(ctx context.Context, op string) (Handle, error) {
+		observers.Add(1)
+		return fakeHandle{wait: func() (int, error) {
+			select {
+			case <-ready:
+				return 9, nil
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}}, nil
+	}
+	for range 2 {
+		attempt, cancel := context.WithCancel(ctx)
+		err := f.s.Recover(attempt)
+		cancel()
+		require.NoError(t, err)
+	}
+	close(ready)
+	require.Eventually(t, func() bool {
+		p, err := f.s.Execution(ctx, id, e.ID, 0)
+		return err == nil && p.Execution.ExitCode != nil && *p.Execution.ExitCode == 9
+	}, 3*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, observers.Load())
 }

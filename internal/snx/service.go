@@ -10,6 +10,8 @@ import (
 type Service struct {
 	api        func() *contract
 	daemon     context.Context
+	observers  sync.Map // execution ID -> live Incus observer
+	deliveries sync.Map // sandbox ID -> owner of live delivery
 	activeExec sync.Map // execution ID -> *execProgress
 	portMu     sync.Mutex
 	portLocks  map[string]*portLock

@@ -161,14 +161,26 @@ func (s *Service) observeExec(ctx context.Context, id, eid, op string) error {
 	if _, err := s.db.sql.ExecContext(ctx, "UPDATE executions SET truncated=1 WHERE id=? AND state=?", eid, ExecutionRunning); err != nil {
 		return err
 	}
-	if op != "" {
-		if h, err := s.host.Observe(ctx, id, op); err == nil {
-			go s.waitExec(id, eid, h, nil)
-			return nil
-		}
+	if op == "" {
+		return s.finishExec(eid, ExecutionInterrupted, nil, s.now().UTC())
 	}
-	// A missing operation does not prove that the process is gone.
-	return s.finishExec(eid, ExecutionInterrupted, nil, s.now().UTC())
+	// Keep the claim while looking up and waiting for the operation. Neither
+	// Incus call should hold up startup or end when a recovery pass returns.
+	if _, live := s.observers.LoadOrStore(eid, struct{}{}); live {
+		return nil
+	}
+	go func() {
+		defer s.observers.Delete(eid)
+		if h, err := s.host.Observe(s.daemon, id, op); err == nil {
+			s.waitExec(id, eid, h, nil)
+			return
+		}
+		// A missing operation does not prove that the process is gone.
+		if err := s.finishExec(eid, ExecutionInterrupted, nil, s.now().UTC()); err != nil {
+			slog.Error("interrupt execution", "id", eid, "error", err)
+		}
+	}()
+	return nil
 }
 
 // RecoverExec runs before accepting requests. Never re-submit a command.
@@ -183,7 +195,7 @@ func (s *Service) RecoverExec(ctx context.Context) error {
 		if err := rows.Scan(&id, &eid, &op); err != nil {
 			return err
 		}
-		if err := s.observeExec(s.daemon, id, eid, op); err != nil {
+		if err := s.observeExec(ctx, id, eid, op); err != nil {
 			return err
 		}
 	}

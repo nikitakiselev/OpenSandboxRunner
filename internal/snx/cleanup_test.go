@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -225,4 +226,18 @@ func TestRecoverUnexpectedRunning(t *testing.T) {
 	var ram int64
 	require.NoError(t, f.db.sql.QueryRow("SELECT reserved_ram FROM sandboxes WHERE id=?", id).Scan(&ram))
 	require.Equal(t, int64(8*gib), ram)
+}
+
+func TestExpiredGraceDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, f := t.Context(), fixture(t)
+		id := f.running(t)
+		_, _, err := f.s.claim(ctx, id, "receive")
+		require.NoError(t, err)
+		f.advance(24 * time.Hour)
+		start := time.Now()
+		require.NoError(t, f.s.Sweep(ctx))
+		require.Equal(t, 10*time.Second, time.Since(start))
+		require.NotContains(t, f.host.instances, id)
+	})
 }
