@@ -184,3 +184,64 @@ func TestPortRetryAfterUncertainApply(t *testing.T) {
 	_, err = f.s.Publish(ctx, b, in)
 	require.NoError(t, err)
 }
+
+func TestPortStartRollbackWhenPowerOffFails(t *testing.T) {
+	ctx := t.Context()
+	f := fixture(t)
+	id, other := f.running(t), f.running(t)
+	first := PublishInput{Name: "first", Port: 8080, Protocol: "tcp", HostPort: 31000}
+	second := PublishInput{Name: "second", Port: 8081, Protocol: "tcp", HostPort: 31001}
+	for _, in := range []PublishInput{first, second} {
+		_, err := f.s.Publish(ctx, id, in)
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.s.Stop(ctx, id))
+	f.host.occupied["tcp:31001"] = true
+	f.host.stopErr = errors.New("instance did not stop")
+
+	err := f.s.Start(ctx, id)
+	require.ErrorIs(t, err, ErrPortBusy)
+	require.ErrorIs(t, err, f.host.stopErr)
+	b, err := f.s.Inspect(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, Failed, b.State)
+	require.Equal(t, Running, f.host.instances[id].State)
+	require.Empty(t, f.host.proxies[id])
+	ports, err := f.s.Ports(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, ports, 2)
+	for _, p := range ports {
+		require.Equal(t, PortReserved, p.State)
+	}
+	_, err = f.s.Publish(ctx, other, first)
+	require.ErrorIs(t, err, ErrPortBusy)
+}
+
+func TestPortStartRetriesPendingUnpublish(t *testing.T) {
+	ctx := t.Context()
+	f := fixture(t)
+	id, other := f.running(t), f.running(t)
+	in := PublishInput{Name: "web", Port: 8080, Protocol: "tcp", HostPort: 31000}
+	p, err := f.s.Publish(ctx, id, in)
+	require.NoError(t, err)
+	require.NoError(t, f.s.Stop(ctx, id))
+	f.host.proxyRemoveErr = errors.New("proxy removal was not confirmed")
+	require.ErrorIs(t, f.s.Unpublish(ctx, id, p.ID), f.host.proxyRemoveErr)
+
+	require.ErrorIs(t, f.s.Start(ctx, id), f.host.proxyRemoveErr)
+	b, err := f.s.Inspect(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, Stopped, b.State)
+	ports, err := f.s.Ports(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, ports, 1)
+	require.Equal(t, portRemoving, ports[0].State)
+
+	f.host.proxyRemoveErr = nil
+	require.NoError(t, f.s.Start(ctx, id))
+	ports, err = f.s.Ports(ctx, id)
+	require.NoError(t, err)
+	require.Empty(t, ports)
+	_, err = f.s.Publish(ctx, other, in)
+	require.NoError(t, err)
+}

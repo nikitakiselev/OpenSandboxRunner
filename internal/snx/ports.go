@@ -319,6 +319,7 @@ func (s *Service) stopPorts(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
+// restorePorts requires pending publication changes to have been reconciled.
 func (s *Service) restorePorts(ctx context.Context, id string) error {
 	ports, err := s.ports(ctx, id)
 	if err != nil {

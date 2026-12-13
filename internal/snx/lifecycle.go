@@ -215,6 +215,9 @@ func (s *Service) Start(ctx context.Context, id string) error {
 	if err = checkHardware(b, info, s.cfg); err != nil {
 		return err
 	}
+	if err = s.reconcilePorts(ctx, id); err != nil {
+		return err
+	}
 	if err = s.db.Reserve(ctx, Reservation{ID: id}, info.Capacity); err != nil {
 		return err
 	}
@@ -233,7 +236,8 @@ func (s *Service) Start(ctx context.Context, id string) error {
 		return nil
 	}
 	if stopErr := s.host.Power(ctx, b, false); stopErr != nil {
-		return errors.Join(hostError(id, err), stopErr, s.transition(ctx, id, Starting, Failed, stopErr.Error()))
+		cleanupErr := errors.Join(hostError(id, stopErr), s.detachPorts(ctx, id))
+		return errors.Join(hostError(id, err), cleanupErr, s.transition(ctx, id, Starting, Failed, cleanupErr.Error()))
 	}
 	if stopErr := s.stopPorts(ctx, id); stopErr != nil {
 		return errors.Join(hostError(id, err), stopErr, s.transition(ctx, id, Starting, Failed, stopErr.Error()))
