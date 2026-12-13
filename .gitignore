@@ -1,1 +1,18 @@
+# Editor and OS files
 .idea/
+.DS_Store
+
+# Local Go binaries and test output
+/snx
+/snx.exe
+/check
+/check.exe
+*.test
+*.test.exe
+/coverage.out
+
+# Python bytecode
+__pycache__/
+
+# Local planning documents
+/docs/superpowers/

@@ -1,6 +1,6 @@
 # OpenSandboxRunner
 
-Use the [`snx-runner` skill](.agents/skills/snx-runner/SKILL.md) when using the
+Use the [`snx-runner` skill](skills/snx-runner/SKILL.md) when using the
 OpenSandboxRunner API through `snx`.
 
 Change the HTTP API, OpenAPI schema, MCP tools, and tests in the same commit.

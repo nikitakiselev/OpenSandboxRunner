@@ -1,18 +1,17 @@
-# Install OpenSandboxRunner
+# Server access and recovery
 
-Run this command on an Ubuntu 24.04 server with systemd and loop devices.
+The [installer](../README.md#install) compiles `snx` and builds the base sandbox
+image on the server. It prints the MCP and OpenAPI URLs once the runner is
+ready. If installation stops early, run the installer again to resume it.
 
-```bash
-bash -c 'installer=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/main/deploy/install.sh) && bash -c "$installer"'
-```
+## Connect after installation
 
-The installer requires root or passwordless sudo. It installs Incus from the
-Ubuntu package repository, sets up the storage and network needed by `snx`,
-builds the base image, and prints the MCP URL. It runs without configuration
-prompts.
+If the installer printed `LAN access`, use an MCP client on the computer at
+that address. If it printed `Access is limited to the server itself`, use a
+client running on the server.
 
-When run over a direct IPv4 SSH connection on a private LAN, it allows the SSH
-client's address to access the API. Otherwise, access is limited to the server.
+Follow the [MCP setup for OpenCode or Codex](../README.md#configure-mcp). For
+another MCP client, add the printed URL as a Streamable HTTP server. Read the
+tool descriptions in your client for arguments and results.
 
-Run the same command again to resume an interrupted installation. See
-[Uninstall](uninstall.md) to remove OpenSandboxRunner.
+For HTTP requests, open the OpenAPI URL printed by the installer.
