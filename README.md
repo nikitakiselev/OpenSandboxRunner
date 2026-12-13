@@ -16,8 +16,8 @@ commands, publish ports, and transfer files. Push commits to a sandbox with Git.
 
 ## Install
 
-On Ubuntu 24.04 with Bash, `curl`, systemd, and loop devices, run this as root
-or as a user with passwordless `sudo`.
+On Ubuntu 24.04 (amd64 or arm64) with Bash, `curl`, systemd, and loop devices,
+run this as root or as a user with passwordless `sudo`.
 
 ```bash
 bash -c 'installer=$(curl -fsSL https://raw.githubusercontent.com/nikitakiselev/OpenSandboxRunner/main/deploy/install.sh) && bash -c "$installer"'
@@ -29,8 +29,8 @@ Use the printed MCP URL to [configure your client](#configure-mcp). See the
 ## Update
 
 Rerunning the installer after a completed install starts the existing service
-and prints its URLs. To move to the latest code on `main`, first copy out any
-sandbox files you need. Then [uninstall](#uninstall) and
+and prints its URLs. To install a newer release, first copy out any sandbox
+files you need. Then [uninstall](#uninstall) and
 [install again](#install).
 
 ## Uninstall
