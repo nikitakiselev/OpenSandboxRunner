@@ -46,3 +46,18 @@ func TestRollbackCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerIPv4(t *testing.T) {
+	// The wildcard web listener also responds on the Docker bridge.
+	const state = `{"network":{
+       "docker0":{"addresses":[{"family":"inet","scope":"global","address":"172.17.0.1"}]},
+       "eth0":{"addresses":[
+           {"family":"inet6","scope":"link","address":"fe80::1"},
+           {"family":"inet","scope":"global","address":"10.232.61.108"}
+       ]}
+    }}`
+	require.Equal(t, "10.232.61.108", peerIPv4([]byte(state)))
+	require.Panics(t, func() {
+		peerIPv4([]byte(`{"network":{"docker0":{"addresses":[{"family":"inet","scope":"global","address":"172.17.0.1"}]}}}`))
+	})
+}

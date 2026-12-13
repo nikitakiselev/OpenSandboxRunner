@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lxc/incus/shared/api"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -153,6 +154,18 @@ func udp(id string) string {
 	return marker
 }
 
+func peerIPv4(data []byte) string {
+	var state api.InstanceState
+	must(json.Unmarshal(data, &state))
+	// SNX attaches its isolated Incus NIC as eth0. Docker can add other NICs.
+	for _, addr := range state.Network["eth0"].Addresses {
+		if addr.Family == "inet" && addr.Scope == "global" && net.ParseIP(addr.Address).To4() != nil {
+			return addr.Address
+		}
+	}
+	panic("B has no global IPv4 address on the Incus NIC eth0")
+}
+
 func checkNetwork() {
 	udpA, udpB := udp(a), udp(b)
 	check(udpA == "alpha" && udpB == "beta", "UDP: %q %q", udpA, udpB)
@@ -160,8 +173,9 @@ func checkNetwork() {
 	conn, err := net.DialTimeout("tcp4", lan, 3*time.Second)
 	must(err)
 	must(conn.Close())
-	peer := guest(b, "hostname -I | awk '{print $1}'")
-	check(net.ParseIP(peer).To4() != nil, "peer IP %s", peer)
+	state, err := exec.Command("incus", "query", "/1.0/instances/"+b+"/state").Output()
+	must(err)
+	peer := peerIPv4(state)
 	check(guest(b, "curl --max-time 3 -fsS http://"+peer+":8000/") == "beta", "B is not serving beta on %s:8000", peer)
 	proxy := port(b, "web")
 	res, err := client.Get("http://" + proxy)
