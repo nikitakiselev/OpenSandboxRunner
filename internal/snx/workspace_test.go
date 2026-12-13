@@ -257,6 +257,7 @@ func TestRecoverFinishedInit(t *testing.T) {
 	require.NoError(t, f.s.beginStep(ctx, id, "owner", "hook-1", "post-init"))
 	require.NoError(t, f.s.finishStep(id, "owner", "hook-1", ExecutionCompleted, new(0)))
 	// A crash between journaling a successful post-init and releasing its claim.
+	f.host.refs[id], f.host.active[id] = sha, sha
 	f.reopen(t)
 	require.NoError(t, f.s.Recover(ctx))
 	b, err := f.s.Inspect(ctx, id)

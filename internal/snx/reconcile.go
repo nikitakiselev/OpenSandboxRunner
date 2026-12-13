@@ -144,9 +144,9 @@ func (s *Service) recoverOwned(ctx context.Context, b Sandbox, actual SandboxSta
 		return err
 	}
 	if b.State == Starting {
-		return s.transition(ctx, id, Starting, Running, "")
+		return s.startDelivery(ctx, id)
 	}
-	return nil
+	return s.recoverDelivery(ctx, id)
 }
 
 func (s *Service) recoverCommand(ctx context.Context, id string) error {

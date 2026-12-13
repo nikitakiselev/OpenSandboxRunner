@@ -245,7 +245,7 @@ func (s *Service) Start(ctx context.Context, id string) error {
 		err = s.restorePorts(ctx, id)
 	}
 	if err == nil {
-		err = s.transition(ctx, id, Starting, Running, "")
+		err = s.startDelivery(ctx, id)
 	}
 	if err == nil {
 		return nil

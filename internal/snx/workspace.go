@@ -3,8 +3,10 @@ package snx
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"time"
 )
@@ -31,9 +33,18 @@ func (s *Service) admitBootstrap(ctx context.Context, id, owner string) error {
 	return tx.Commit()
 }
 
-const bootstrapScript = `
+//go:embed pre-receive
+var preReceive string
+
+var bootstrapScript = `
 test "$(readlink /workspace)" = /var/lib/snx/trees/empty
 git init -q --bare --initial-branch=main /var/lib/snx/repo.git
+cd /var/lib/snx/repo.git
+git config http.receivepack true
+git config receive.denyNonFastForwards true
+cat > hooks/pre-receive <<'SNX_HOOK'
+` + preReceive + `SNX_HOOK
+chmod +x hooks/pre-receive
 `
 
 func (s *Service) bootstrap(ctx context.Context, id string) error {
@@ -72,6 +83,14 @@ mv -Tf "/.snx-$3" /workspace
 var fullSHA = regexp.MustCompile("^[0-9a-f]{40}$")
 
 func (s *Service) prepare(ctx context.Context, id, sha, owner string) error {
+	if err := s.beginPrepare(ctx, id, owner); err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, workspaceOwner{}, owner)
+	return s.checkout(ctx, id, sha, "")
+}
+
+func (s *Service) beginPrepare(ctx context.Context, id, owner string) error {
 	res, err := s.db.sql.ExecContext(ctx, `UPDATE operations SET phase='workspace'
  WHERE id=? AND owner=? AND phase IN ('prepare','receive')
  AND EXISTS(SELECT 1 FROM sandboxes WHERE id=? AND state='running')`, id, owner, id)
@@ -85,8 +104,7 @@ func (s *Service) prepare(ctx context.Context, id, sha, owner string) error {
 	if n == 0 {
 		return fault("busy", id, ErrBusy)
 	}
-	ctx = context.WithValue(ctx, workspaceOwner{}, owner)
-	return s.checkout(ctx, id, sha, "")
+	return nil
 }
 
 var errTreeGone = errors.New("prepared worktree missing")
@@ -231,7 +249,7 @@ func (s *Service) interruptWorkspace(ctx context.Context, tx *sql.Tx, id string,
  OR EXISTS(SELECT 1 FROM operations WHERE id=? AND phase IN ('workspace','workspace-run')))`, now, id, id); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase='workspace' OR (phase IN ('workspace-run','prepare') AND ?))`, id, stopped)
+	_, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE id=? AND (phase IN ('workspace','prepare','receive') OR (phase='workspace-run' AND ?))`, id, stopped)
 	return err
 }
 
@@ -240,4 +258,109 @@ func (s *Service) pruneStopped(ctx context.Context, id string) error {
 		return s.recordFailure(ctx, id, Stopped, fmt.Errorf("prune workspace: %w", err))
 	}
 	return nil
+}
+
+// Reserve delivery before publishing Running. Exec can otherwise slip between
+// the transition and reconciliation on Start.
+func (s *Service) startDelivery(ctx context.Context, id string) error {
+	owner := newToken()
+	if _, err := s.db.sql.ExecContext(ctx, "INSERT INTO operations(id,owner,phase) VALUES(?,?,'prepare')", id, owner); err != nil {
+		return err
+	}
+	release := func() { s.releaseOperation(id, owner) }
+	return s.deliver(id, owner, release, true)
+}
+
+// A possibly running workspace step or command keeps its reservation
+// until process termination is confirmed.
+func (s *Service) recoverDelivery(ctx context.Context, id string) error {
+	owner, release, err := s.claim(ctx, id, "prepare")
+	if errors.Is(err, ErrBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.deliver(id, owner, release, true)
+}
+
+// Journal the new SHA synchronously. Hand off this exact claim to the
+// worker; releasing and reacquiring would let commands observe a stale tree.
+func (s *Service) deliver(id, owner string, release func(), recovering bool) error {
+	ctx := context.WithValue(s.daemon, workspaceOwner{}, owner)
+	b, err := s.Inspect(ctx, id)
+	var work func() error
+	if err == nil && b.GitURL != "" {
+		work, err = s.pendingDelivery(ctx, id, owner, b.Workspace, recovering)
+	}
+	if err == nil && recovering && b.State == Starting {
+		err = s.transition(ctx, id, Starting, Running, "")
+	}
+	if err != nil || work == nil {
+		release()
+		return err
+	}
+	go func() {
+		defer release()
+		if err := work(); err != nil {
+			slog.Error("workspace preparation", "id", id, "error", err)
+		}
+	}()
+	return nil
+}
+
+func (s *Service) pendingDelivery(ctx context.Context, id, owner string, w Workspace, recovering bool) (func() error, error) {
+	sha, err := s.head(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if recovering {
+		active, err := s.gitSHA(ctx, id, "active", `test -d /workspace
+link=$(readlink /workspace)
+if [ "$link" != /var/lib/snx/trees/empty ]; then
+ test ! -L "$link"
+ printf '%s\n' "$link" | grep -Eq '^/var/lib/snx/trees/snx-[a-f0-9]{32}$'
+ git -C /workspace rev-parse --verify HEAD
+fi`)
+		if err != nil {
+			return nil, err
+		}
+		if active != w.ActiveSHA {
+			if w.Phase != "activate" || active == "" || active != w.RequestedSHA {
+				return nil, fmt.Errorf("unexpected /workspace SHA %q (expected %q)", active, w.ActiveSHA)
+			}
+			return s.finishActivation(ctx, id, owner, active)
+		}
+	}
+	// A crash after journaling checkout but before launching the worker
+	// leaves the same ref queued. Never automatically retry a failed hook.
+	queued := recovering && w.State == WorkspacePreparing && w.Phase == "checkout"
+	if sha == "" || (sha == w.RequestedSHA && !queued) {
+		return nil, nil
+	}
+	if err = s.phase(ctx, id, "checkout", WorkspacePreparing, sha, "", nil); err != nil {
+		return nil, err
+	}
+	return func() error { return s.prepare(ctx, id, sha, owner) }, nil
+}
+
+// Crash between atomic rename and the SQLite transition. post-init cannot
+// have been submitted before its phase was journaled.
+func (s *Service) finishActivation(ctx context.Context, id, owner, active string) (func() error, error) {
+	var initialized bool
+	if err := s.db.sql.QueryRowContext(ctx, "SELECT init_ok FROM workspace WHERE id=?", id).Scan(&initialized); err != nil {
+		return nil, err
+	}
+	if initialized {
+		return nil, s.phase(ctx, id, "", WorkspaceReady, active, "", nil)
+	}
+	if err := s.phase(ctx, id, "post-init", WorkspaceInitializing, active, "", nil); err != nil {
+		return nil, err
+	}
+	return func() error {
+		if err := s.beginPrepare(ctx, id, owner); err != nil {
+			return err
+		}
+		return s.hook(ctx, id, "post-init", active, "/workspace")
+	}, nil
 }

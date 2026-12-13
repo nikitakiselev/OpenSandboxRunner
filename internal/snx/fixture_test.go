@@ -30,6 +30,7 @@ func fixture(t *testing.T) *testFixture {
 	f := &testFixture{path: path, db: db, now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
 	db.now = func() time.Time { return f.now }
 	f.host = &fakeHost{t: t, db: db, lost: make(chan struct{}),
+		refs: map[string]string{}, active: map[string]string{},
 		instances: map[string]Instance{}, exits: map[string][]int{}, calls: map[string]int{},
 		occupied: map[string]bool{},
 		proxies:  map[string]map[string]Port{},
@@ -43,6 +44,7 @@ func fixture(t *testing.T) *testFixture {
 }
 
 type fakeHost struct {
+	refs, active                  map[string]string
 	exits                         map[string][]int
 	calls                         map[string]int
 	pruneErr                      error
@@ -188,6 +190,16 @@ func (h *fakeHost) Run(ctx context.Context, id string, p Process) (Handle, error
 		code := 0
 		if exits := h.exits[name]; len(exits) > 0 {
 			code, h.exits[name] = exits[0], exits[1:]
+		}
+		if code == 0 {
+			switch name {
+			case "head":
+				fmt.Fprintln(p.Stdout, h.refs[id])
+			case "active":
+				fmt.Fprintln(p.Stdout, h.active[id])
+			case "activate":
+				h.active[id] = p.Argv[4]
+			}
 		}
 		return fakeHandle{wait: func() (int, error) { return code, nil }}, nil
 	}

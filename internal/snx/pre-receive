@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+reject() {
+    echo 'SNX accepts one fast-forward update of refs/heads/main' >&2
+    exit 1
+}
+
+zero=0000000000000000000000000000000000000000
+read -r old new ref || reject
+[ "$ref" = refs/heads/main ] && [ "$new" != "$zero" ] || reject
+if read -r extra; then reject; fi
+if [ "$old" != "$zero" ]; then
+    git merge-base --is-ancestor "$old" "$new" || reject
+fi
