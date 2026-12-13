@@ -165,3 +165,65 @@ func TestUncertainLaunch(t *testing.T) {
 	_, err = f.s.claim(ctx, id, "receive")
 	require.ErrorIs(t, err, ErrBusy)
 }
+
+func TestStopDrainsOutput(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	write := make(chan struct{})
+	f.host.run = func(ctx context.Context, p Process) (Handle, error) {
+		return fakeHandle{wait: func() (int, error) {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-write:
+			}
+			_, err := p.Stderr.Write([]byte("buffered"))
+			return 17, err
+		}}, nil
+	}
+	e, err := f.s.Exec(ctx, id, Command{Command: "test"})
+	require.NoError(t, err)
+	events, err := f.s.Watch(ctx, id, e.ID)
+	require.NoError(t, err)
+	require.Equal(t, "id", (<-events).Type)
+	stopped := make(chan error, 1)
+	go func() { stopped <- f.s.Stop(ctx, id) }()
+	require.Eventually(t, func() bool {
+		f.host.mu.Lock()
+		defer f.host.mu.Unlock()
+		return f.host.instances[id].State == Stopped
+	}, time.Second, time.Millisecond)
+	select {
+	case event := <-events:
+		t.Fatalf("published before final write: %+v", event)
+	case <-time.After(60 * time.Millisecond):
+	}
+	close(write)
+	require.NoError(t, <-stopped)
+	require.Equal(t, Event{Type: "stderr", Cursor: 9, Data: "buffered"}, <-events)
+	require.Equal(t, Event{Type: "exit", Cursor: 10, ExitCode: new(17), State: ExecutionCompleted}, <-events)
+	_, ok := <-events
+	require.False(t, ok)
+}
+
+func TestLostStreamSealsJournal(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id := f.running(t)
+	var p Process
+	f.host.run = func(_ context.Context, in Process) (Handle, error) {
+		p = in
+		return fakeHandle{wait: func() (int, error) { return 0, errors.New("connection lost") }}, nil
+	}
+	e, err := f.s.Exec(ctx, id, Command{Command: "test"})
+	require.NoError(t, err)
+	events, err := f.s.Watch(ctx, id, e.ID)
+	require.NoError(t, err)
+	require.Equal(t, "id", (<-events).Type)
+	require.Equal(t, Event{Type: "exit", Cursor: 2, State: ExecutionInterrupted, Truncated: true}, <-events)
+	_, err = p.Stdout.Write([]byte("late"))
+	require.Error(t, err)
+	page, err := f.s.Execution(ctx, id, e.ID, 0)
+	require.NoError(t, err)
+	require.Empty(t, page.Chunks)
+	require.True(t, page.Truncated)
+}

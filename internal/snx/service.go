@@ -25,12 +25,12 @@ func DefaultConfig() Config {
 }
 
 type Service struct {
-	daemon    context.Context
-	launching sync.Map // execution ID -> chan struct{}, closed after Host.Run returns
-	db        *Store
-	host      Host
-	cfg       Config
-	now       func() time.Time
+	daemon     context.Context
+	activeExec sync.Map // execution ID -> *execProgress
+	db         *Store
+	host       Host
+	cfg        Config
+	now        func() time.Time
 }
 
 func New(db *Store, h Host, c Config, now func() time.Time) *Service {

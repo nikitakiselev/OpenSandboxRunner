@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -43,6 +44,12 @@ type Page struct {
 	Truncated  bool      `json:"truncated"`
 }
 
+type execProgress struct {
+	submitted chan struct{}
+	sealed    chan struct{}
+	drained   chan struct{}
+}
+
 func (s *Service) Exec(ctx context.Context, id string, in Command) (Execution, error) {
 	if strings.TrimSpace(in.Command) == "" {
 		return Execution{}, fault("invalid_request", id, errors.New("command required"))
@@ -54,19 +61,22 @@ func (s *Service) Exec(ctx context.Context, id string, in Command) (Execution, e
 		in.Env = map[string]string{}
 	}
 	e := Execution{ID: "exec-" + newToken(), SandboxID: id, Command: in.Command, State: ExecutionRunning, StartedAt: s.now().UTC()}
-	ready := make(chan struct{})
-	s.launching.Store(e.ID, ready)
-	defer s.launching.Delete(e.ID)
-	defer close(ready)
+	progress := &execProgress{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	s.activeExec.Store(e.ID, progress)
+	defer close(progress.submitted)
 	if err := s.reserveOperation(ctx, id, "exec", e.ID, &e); err != nil {
+		s.activeExec.Delete(e.ID)
 		return Execution{}, err
 	}
 
 	ctx = s.daemon
 	p := Process{Argv: []string{"/bin/sh", "-c", in.Command}, Dir: in.Workdir, Env: in.Env,
-		Stdout: journalWriter{s.db, e.ID, "stdout"}, Stderr: journalWriter{s.db, e.ID, "stderr"}}
+		Stdout: journalWriter{s.db, e.ID, "stdout", progress.sealed}, Stderr: journalWriter{s.db, e.ID, "stderr", progress.sealed}}
 	h, err := s.host.Run(ctx, id, p)
 	if err != nil {
+		defer s.activeExec.Delete(e.ID)
+		defer close(progress.drained)
+		close(progress.sealed)
 		e.State = ExecutionFailed
 		if errors.Is(err, errExecUncertain) {
 			e.State = ExecutionInterrupted
@@ -76,7 +86,11 @@ func (s *Service) Exec(ctx context.Context, id string, in Command) (Execution, e
 	}
 	err = s.recordHandle(ctx, e.ID, h.ID())
 	// Even when persistence fails, drain and observe the accepted operation.
-	go s.waitExec(id, e.ID, h, false)
+	go func() {
+		defer s.activeExec.Delete(e.ID)
+		defer close(progress.drained)
+		s.waitExec(id, e.ID, h, progress.sealed)
+	}()
 	return e, err
 }
 
@@ -95,8 +109,11 @@ func (s *Service) recordHandle(ctx context.Context, eid, op string) error {
 	return tx.Commit()
 }
 
-func (s *Service) waitExec(id, eid string, h Handle, recovered bool) {
+func (s *Service) waitExec(id, eid string, h Handle, sealed chan struct{}) {
 	code, err := h.Wait()
+	if sealed != nil {
+		close(sealed)
+	}
 	state := ExecutionCompleted
 	var exit *int
 	switch {
@@ -107,7 +124,7 @@ func (s *Service) waitExec(id, eid string, h Handle, recovered bool) {
 	default:
 		state = ExecutionInterrupted
 	}
-	if state == ExecutionInterrupted && !recovered && s.daemon.Err() == nil {
+	if state == ExecutionInterrupted && sealed != nil && s.daemon.Err() == nil {
 		if err := s.observeExec(s.daemon, id, eid, h.ID()); err != nil {
 			slog.Error("observe execution", "id", eid, "error", err)
 		}
@@ -126,8 +143,8 @@ func (s *Service) finishExec(eid string, state ExecutionState, code *int, at tim
 	defer tx.Rollback()
 	// Power-off may have already detached this owner. An old observer
 	// cannot change the result or unlock a later execution.
-	_, err = tx.Exec(`UPDATE executions SET state=?,exit_code=?,finished_at=?
- WHERE id=? AND EXISTS(SELECT 1 FROM operations WHERE owner=? AND phase='exec')`, state, code, at.Format(time.RFC3339Nano), eid, eid)
+	_, err = tx.Exec(`UPDATE executions SET state=?,exit_code=?,finished_at=?,truncated=truncated OR ?
+ WHERE id=? AND EXISTS(SELECT 1 FROM operations WHERE owner=? AND phase='exec')`, state, code, at.Format(time.RFC3339Nano), state == ExecutionInterrupted, eid, eid)
 	if err != nil {
 		return err
 	}
@@ -146,7 +163,7 @@ func (s *Service) observeExec(ctx context.Context, id, eid, op string) error {
 	}
 	if op != "" {
 		if h, err := s.host.Observe(ctx, id, op); err == nil {
-			go s.waitExec(id, eid, h, true)
+			go s.waitExec(id, eid, h, nil)
 			return nil
 		}
 	}
@@ -178,6 +195,7 @@ const outputLimit = 1 << 20
 type journalWriter struct {
 	db          *Store
 	eid, stream string
+	sealed      <-chan struct{}
 }
 
 // Cursor 1 identifies the execution. Output cursors count bytes across
@@ -201,8 +219,20 @@ func (w journalWriter) appendChunk(b []byte) error {
 		return err
 	}
 	defer tx.Rollback()
+	// BEGIN IMMEDIATE serializes this check and the write with terminal
+	// updates, including forced closure after a drain timeout.
+	select {
+	case <-w.sealed:
+		return io.ErrClosedPipe
+	default:
+	}
 	var cursor int64
-	if err = tx.QueryRow("SELECT coalesce(max(cursor),1) FROM chunks WHERE exec_id=?", w.eid).Scan(&cursor); err != nil {
+	err = tx.QueryRow(`SELECT coalesce((SELECT max(cursor) FROM chunks WHERE exec_id=?),1)
+  FROM executions WHERE id=? AND state=?`, w.eid, w.eid, ExecutionRunning).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return io.ErrClosedPipe
+	}
+	if err != nil {
 		return err
 	}
 	cursor += int64(len(b))

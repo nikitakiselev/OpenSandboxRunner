@@ -81,28 +81,41 @@ func (s *Service) claim(ctx context.Context, id, kind string) (func(), error) {
 
 // Stopping already excludes new claims. Let a previously admitted launch
 // finish submitting before power-off, never wait for the command itself.
-func (s *Service) awaitLaunch(ctx context.Context, id string) error {
+func (s *Service) currentExec(ctx context.Context, id string) (*execProgress, error) {
 	var owner string
 	err := s.db.sql.QueryRowContext(ctx, "SELECT owner FROM operations WHERE id=?", id).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if ready, ok := s.launching.Load(owner); ok {
-		<-ready.(chan struct{})
+	if progress, ok := s.activeExec.Load(owner); ok {
+		return progress.(*execProgress), nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (s *Service) interruptStopped(ctx context.Context, id string) error {
+	// Power confirms process termination, not that the WebSocket reader has
+	// flushed its buffers. Never hold a SQLite transaction while it drains.
+	progress, err := s.currentExec(ctx, id)
+	if err != nil {
+		return err
+	}
+	if progress != nil {
+		select {
+		case <-progress.drained:
+		case <-s.daemon.Done():
+		case <-time.After(10 * time.Second):
+		}
+	}
 	tx, err := s.db.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, "UPDATE executions SET state=?,finished_at=? WHERE sandbox_id=? AND state=?", ExecutionInterrupted, s.now().UTC().Format(time.RFC3339Nano), id, ExecutionRunning)
+	_, err = tx.ExecContext(ctx, "UPDATE executions SET state=?,finished_at=?,truncated=1 WHERE sandbox_id=? AND state=?", ExecutionInterrupted, s.now().UTC().Format(time.RFC3339Nano), id, ExecutionRunning)
 	if err != nil {
 		return err
 	}
