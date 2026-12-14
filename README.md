@@ -1,6 +1,6 @@
 # OpenSandboxRunner
 
-OpenSandboxRunner runs disposable Linux sandboxes. Use MCP or HTTP to run
+OpenSandboxRunner runs disposable Linux sandboxes. Use `snc`, MCP, or HTTP to run
 commands, publish ports, and transfer files. Push commits to a sandbox with Git.
 
 ## Table of contents
@@ -8,6 +8,7 @@ commands, publish ports, and transfer files. Push commits to a sandbox with Git.
 - [Install](#install)
 - [Update](#update)
 - [Uninstall](#uninstall)
+- [Use the CLI](#use-the-cli)
 - [Configure MCP](#configure-mcp)
   - [OpenCode](#opencode)
   - [Codex](#codex)
@@ -45,6 +46,33 @@ bash -c 'uninstaller=$(curl -fsSL https://raw.githubusercontent.com/nikitakisele
 
 Remove the `snx` entry from your MCP client. See the
 [removal guide](docs/uninstall.md) if you also want to remove Incus.
+
+## Use the CLI
+
+From the repository root, run `go install ./cmd/snc` with Go installed.
+Add Go's bin directory to your `PATH` to run `snc` by name.
+Set `SNX_URL` to the runner's base URL, dropping `/mcp` from the URL printed
+by the installer. You can also pass `--url` before a command.
+
+```bash
+snc runner_info
+snc sandbox_create --template ubuntu-base
+snc sandbox_exec --id "$SANDBOX_ID" --command 'uname -s'
+```
+
+Set `SANDBOX_ID` to the `id` returned by `sandbox_create`. Run `snc --help` to
+list commands and `snc COMMAND --help` to see their flags. Command names match
+the MCP tools and flag names match the API fields. Pass arrays and objects as
+JSON. The runner applies its defaults to omitted flags.
+
+`sandbox_exec` streams NDJSON by default. Pass `--sync false` to start the
+command in the background and read its output with `sandbox_execution`.
+File commands use standard input and output for file data.
+
+```bash
+snc sandbox_upload --id "$SANDBOX_ID" --path /tmp/report.bin < report.bin
+snc sandbox_download --id "$SANDBOX_ID" --path /tmp/report.bin > report-copy.bin
+```
 
 ## Configure MCP
 

@@ -3,38 +3,23 @@ package snx
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+
+	spec "snx"
 )
 
-//go:embed openapi.json
-var openAPI []byte
-
-type object = map[string]any
+type object = spec.Object
 type contract struct {
 	document   []byte
 	operations map[string]*operation
 }
 type operation struct {
-	OperationID, Summary string
-	Parameters           []struct {
-		Name, In string
-		Required bool
-		Schema   object
-	}
-	RequestBody struct {
-		Content map[string]struct{ Schema object }
-	}
-	Responses map[string]struct {
-		Content map[string]struct{ Schema object }
-	}
-	route         string
+	*spec.Operation
 	input, output object
 	validator     *jsonschema.Schema
 }
@@ -49,78 +34,41 @@ func mustJSON(v any) []byte {
 	return data
 }
 
-func decodeSpec(data []byte, dst any) {
-	if err := json.Unmarshal(data, dst); err != nil {
-		panic(err)
-	}
-}
-
 func compileContract(d Limits) *contract {
-	var spec object
-	decodeSpec(openAPI, &spec)
-	schemas := spec["components"].(object)["schemas"].(object)
+	doc := spec.Parse()
+	schemas := doc["components"].(object)["schemas"].(object)
 	create := schemas["Create"].(object)["properties"].(object)
 	for k, v := range (object{"cpu": d.CPU, "ram": d.RAM, "disk": d.Disk, "ttl": d.TTL, "gpu": d.GPU}) {
 		create[k].(object)["default"] = v
 	}
-	api := &contract{document: mustJSON(spec), operations: map[string]*operation{}}
-	// MCP tools must be self-contained. Resolve all local schema references
-	// before adding the path and query parameters to each tool's JSON body.
-	var expand func(any) any
-	expand = func(v any) any {
-		switch node := v.(type) {
-		case object:
-			if ref, ok := node["$ref"].(string); ok {
-				var target any = spec
-				for _, part := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
-					target = target.(object)[part]
-				}
-				if target == nil || len(node) != 1 {
-					panic("invalid reference " + ref)
-				}
-				return expand(target)
-			}
-			for key, item := range node {
-				node[key] = expand(item)
-			}
-		case []any:
-			for j, item := range node {
-				node[j] = expand(item)
+	api := &contract{document: mustJSON(doc), operations: map[string]*operation{}}
+	for name, metadata := range spec.Operations(doc) {
+		op := &operation{Operation: metadata}
+		op.input = op.RequestBody.Content["application/json"].Schema
+		if op.input == nil {
+			op.input = object{"type": "object", "properties": object{}, "additionalProperties": false}
+		}
+		props := op.input["properties"].(object)
+		for _, p := range op.Parameters {
+			props[p.Name] = p.Schema
+			if p.Required {
+				required, _ := op.input["required"].([]any)
+				op.input["required"] = append(required, p.Name)
 			}
 		}
-		return v
-	}
-	expand(schemas)
-	for path, methods := range spec["paths"].(object) {
-		for method, raw := range methods.(object) {
-			op := &operation{route: strings.ToUpper(method) + " /api/v1" + path}
-			decodeSpec(mustJSON(expand(raw)), op)
-			op.input = op.RequestBody.Content["application/json"].Schema
-			if op.input == nil {
-				op.input = object{"type": "object", "properties": object{}, "additionalProperties": false}
-			}
-			props := op.input["properties"].(object)
-			for _, p := range op.Parameters {
-				props[p.Name] = p.Schema
-				if p.Required {
-					required, _ := op.input["required"].([]any)
-					op.input["required"] = append(required, p.Name)
-				}
-			}
-			op.output = op.Responses["200"].Content["application/json"].Schema
-			op.adaptMCP(schemas)
-			compiler := jsonschema.NewCompiler()
-			uri := "urn:snx:" + op.OperationID
-			if err := compiler.AddResource(uri, op.input); err != nil {
-				panic(err)
-			}
-			validator, err := compiler.Compile(uri)
-			if err != nil {
-				panic(err)
-			}
-			op.validator = validator
-			api.operations[op.OperationID] = op
+		op.output = op.Responses["200"].Content["application/json"].Schema
+		op.adaptMCP(schemas)
+		compiler := jsonschema.NewCompiler()
+		uri := "urn:snx:" + name
+		if err := compiler.AddResource(uri, op.input); err != nil {
+			panic(err)
 		}
+		validator, err := compiler.Compile(uri)
+		if err != nil {
+			panic(err)
+		}
+		op.validator = validator
+		api.operations[name] = op
 	}
 	return api
 }

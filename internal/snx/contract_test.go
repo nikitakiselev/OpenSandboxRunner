@@ -1,15 +1,23 @@
 package snx
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+
+	spec "snx"
+	"snx/internal/snc"
 )
 
 func TestContractParity(t *testing.T) {
@@ -19,6 +27,15 @@ func TestContractParity(t *testing.T) {
 sandbox_start sandbox_stop sandbox_remove sandbox_set_ttl sandbox_retry sandbox_exec sandbox_execution
 sandbox_ports sandbox_publish sandbox_unpublish sandbox_upload sandbox_download`), slices.Collect(maps.Keys(api)))
 	require.Equal(t, api, mcp)
+	var help bytes.Buffer
+	require.NoError(t, snc.Run(t.Context(), []string{"--help"}, "", http.NoBody, &help))
+	var commands []string
+	for line := range strings.SplitSeq(help.String(), "\n") {
+		if name, ok := strings.CutPrefix(line, "  "); ok {
+			commands = append(commands, name)
+		}
+	}
+	require.ElementsMatch(t, slices.Collect(maps.Keys(api)), commands)
 	exec := api["sandbox_exec"].Input["properties"].(map[string]any)
 	require.Equal(t, true, exec["sync"].(map[string]any)["default"])
 	require.Equal(t, "/workspace", exec["workdir"].(map[string]any)["default"])
@@ -27,6 +44,12 @@ sandbox_ports sandbox_publish sandbox_unpublish sandbox_upload sandbox_download`
 }
 
 type SchemaPair struct{ Input, Output map[string]any }
+
+type testParameter struct {
+	Name, In string
+	Required bool
+	Schema   any
+}
 
 func testMCP(t *testing.T, endpoint string) *mcp.ClientSession {
 	t.Helper()
@@ -83,7 +106,7 @@ func contracts(t *testing.T, s *Service) (map[string]SchemaPair, map[string]Sche
 		actual[tool.Name] = SchemaPair{wire.InputSchema, wire.OutputSchema}
 	}
 	var doc map[string]any
-	require.NoError(t, json.Unmarshal(openAPI, &doc))
+	require.NoError(t, json.Unmarshal([]byte(spec.Document()), &doc))
 	resp, err := server.Client().Get(server.URL + "/openapi.json")
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -100,11 +123,7 @@ func contracts(t *testing.T, s *Service) (map[string]SchemaPair, map[string]Sche
 		for method, op := range methods.(map[string]any) {
 			var spec struct {
 				OperationID string
-				Parameters  []struct {
-					Name, In string
-					Required bool
-					Schema   any
-				}
+				Parameters  []testParameter
 				RequestBody struct {
 					Required bool
 					Content  map[string]struct{ Schema map[string]any }
@@ -129,6 +148,10 @@ func contracts(t *testing.T, s *Service) (map[string]SchemaPair, map[string]Sche
 				require.Len(t, body, 1)
 			}
 			properties := input["properties"].(map[string]any)
+			t.Run("cli/"+name, func(t *testing.T) {
+				_, binary := body["application/octet-stream"]
+				testCLIRequest(t, name, strings.ToUpper(method), path, properties, spec.Parameters, binary)
+			})
 			for _, p := range spec.Parameters {
 				require.Equal(t, strings.Contains(path, "{"+p.Name+"}"), p.In == "path")
 				properties[p.Name] = p.Schema
@@ -186,4 +209,77 @@ func contracts(t *testing.T, s *Service) (map[string]SchemaPair, map[string]Sche
 		"sandbox_upload": "PUT " + prefix + "/files", "sandbox_download": "GET " + prefix + "/files",
 	}, routes)
 	return expected, actual
+}
+
+func testCLIRequest(t *testing.T, name, method, path string, properties object, params []testParameter, binary bool) {
+	t.Helper()
+	samples := object{
+		"id": "sandbox/with a space#", "exec_id": "exec/42", "port_id": "port-42", "path": "/tmp/file +%&.bin",
+		"cursor": 42, "template": "ubuntu-base", "name": "example", "cpu": 2, "ram": "2GiB",
+		"disk": "4GiB", "gpu": false, "ttl": 0, "workdir": "/tmp/a b", "sync": false,
+		"command": "printf '%s' \"$KEY\"", "env": object{"KEY": "a b"},
+		"port": 8000, "protocol": "tcp", "host_port": 31000,
+		"publish": []object{{"name": "web", "port": 8000, "protocol": "udp", "host_port": 31000}},
+	}
+	body := object{}
+	contentType := ""
+	var payload []byte
+	query := url.Values{}
+	args := []string{name}
+	sample := func(key string) any {
+		value, ok := samples[key]
+		require.True(t, ok, "missing CLI fixture for %s", key)
+		switch v := value.(type) {
+		case string, int, bool:
+			args = append(args, "--"+key, fmt.Sprint(v))
+		default:
+			args = append(args, "--"+key, string(mustJSON(value)))
+		}
+		return value
+	}
+	for _, p := range params {
+		v := fmt.Sprint(sample(p.Name))
+		if p.In == "path" {
+			path = strings.ReplaceAll(path, "{"+p.Name+"}", url.PathEscape(v))
+		} else {
+			query.Set(p.Name, v)
+		}
+	}
+	for key := range properties {
+		body[key] = sample(key)
+	}
+	switch {
+	case binary:
+		contentType, payload = "application/octet-stream", []byte{0, 1, 255}
+	case len(body) != 0:
+		contentType, payload = "application/json", mustJSON(body)
+	}
+	type request struct {
+		method, path, query, contentType string
+		body                             []byte
+		err                              error
+	}
+	received := make(chan request, 1)
+	const response = "response from the runner\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		received <- request{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Content-Type"), raw, err}
+		io.WriteString(w, response)
+	}))
+	defer server.Close()
+	var out bytes.Buffer
+	require.NoError(t, snc.Run(t.Context(), args, server.URL+"/proxy/", bytes.NewReader(payload), &out))
+	require.Len(t, received, 1)
+	got := <-received
+	require.NoError(t, got.err)
+	require.Equal(t, method, got.method)
+	require.Equal(t, "/proxy/api/v1"+path, got.path)
+	require.Equal(t, query.Encode(), got.query)
+	require.Equal(t, contentType, got.contentType)
+	if contentType == "application/json" {
+		require.JSONEq(t, string(payload), string(got.body))
+	} else {
+		require.Equal(t, string(payload), string(got.body))
+	}
+	require.Equal(t, response, out.String())
 }

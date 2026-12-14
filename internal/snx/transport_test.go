@@ -19,6 +19,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/stretchr/testify/require"
+
+	"snx/internal/snc"
 )
 
 type testTransport struct {
@@ -74,6 +76,14 @@ func (a *testTransport) tool(name string, args object, isError bool, dst any) {
 	require.NoError(t, json.Unmarshal(data, dst))
 }
 
+func (a *testTransport) cli(input []byte, args ...string) []byte {
+	t := a.t
+	t.Helper()
+	var out bytes.Buffer
+	require.NoError(t, snc.Run(t.Context(), args, a.server.URL, bytes.NewReader(input), &out))
+	return out.Bytes()
+}
+
 func TestTransport(t *testing.T) {
 	f := fixture(t)
 	id := f.running(t)
@@ -95,11 +105,18 @@ func TestTransport(t *testing.T) {
 	}
 	a := newTestTransport(t, f.s)
 	path := "/sandboxes/" + id
-	for _, viaMCP := range []bool{false, true} {
+	for _, transport := range []string{"http", "mcp", "cli"} {
 		var fault Fault
-		if viaMCP {
+		switch transport {
+		case "mcp":
 			a.tool("sandbox_create", object{}, true, &fault)
-		} else {
+		case "cli":
+			var out bytes.Buffer
+			err := snc.Run(t.Context(), []string{"sandbox_create"}, a.server.URL, http.NoBody, &out)
+			require.Error(t, err)
+			require.Empty(t, out.String())
+			require.NoError(t, json.Unmarshal([]byte(err.Error()), &fault))
+		default:
 			require.NoError(t, json.Unmarshal(a.request("POST", "/sandboxes", []byte("{}"), 400), &fault))
 		}
 		require.Equal(t, "invalid_argument", fault.Code)
@@ -108,12 +125,18 @@ func TestTransport(t *testing.T) {
 
 		var result Execution
 		var chunks []Event
-		if viaMCP {
+		switch transport {
+		case "mcp":
 			var page Page
 			a.tool("sandbox_exec", object{"id": id, "command": command}, false, &page)
 			result, chunks = page.Execution, page.Chunks
-		} else {
-			data := a.request("POST", path+"/exec", mustJSON(object{"command": command}), 200)
+		default:
+			var data []byte
+			if transport == "cli" {
+				data = a.cli(nil, "sandbox_exec", "--id", id, "--command", command)
+			} else {
+				data = a.request("POST", path+"/exec", mustJSON(object{"command": command}), 200)
+			}
 			for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
 				var event Event
 				require.NoError(t, json.Unmarshal(line, &event))
@@ -140,9 +163,12 @@ func TestTransport(t *testing.T) {
 		require.Equal(t, "err", stderr)
 
 		var started Execution
-		if viaMCP {
+		switch transport {
+		case "mcp":
 			a.tool("sandbox_exec", object{"id": id, "command": command, "sync": false}, false, &started)
-		} else {
+		case "cli":
+			require.NoError(t, json.Unmarshal(a.cli(nil, "sandbox_exec", "--id", id, "--command", command, "--sync", "false"), &started))
+		default:
 			require.NoError(t, json.Unmarshal(a.request("POST", path+"/exec", mustJSON(object{"command": command, "sync": false}), 200), &started))
 		}
 		require.Equal(t, ExecutionRunning, started.State)
@@ -152,9 +178,12 @@ func TestTransport(t *testing.T) {
 			return err == nil && page.Execution.State == ExecutionCompleted
 		}, 3*time.Second, 10*time.Millisecond)
 		var page Page
-		if viaMCP {
+		switch transport {
+		case "mcp":
 			a.tool("sandbox_execution", object{"id": id, "exec_id": started.ID}, false, &page)
-		} else {
+		case "cli":
+			require.NoError(t, json.Unmarshal(a.cli(nil, "sandbox_execution", "--id", id, "--exec_id", started.ID), &page))
+		default:
 			require.NoError(t, json.Unmarshal(a.request("GET", path+"/executions/"+started.ID+"?cursor=0", nil, 200), &page))
 		}
 		require.Equal(t, 17, *page.Execution.ExitCode)
@@ -224,6 +253,7 @@ func TestTransportFiles(t *testing.T) {
 		a.tool("sandbox_upload", args, false, &ack)
 		require.Equal(t, id, ack["id"])
 		require.Equal(t, data, a.request("GET", endpoint, nil, 200))
+		require.Equal(t, string(data), string(a.cli(nil, "sandbox_download", "--id", id, "--path", path)))
 		delete(args, "data_base64")
 		var payload object
 		a.tool("sandbox_download", args, false, &payload)
@@ -235,6 +265,12 @@ func TestTransportFiles(t *testing.T) {
 	require.Contains(t, link.URL, "path=")
 	require.Equal(t, "http://"+f.s.cfg.Listen+"/api/v1"+endpoint, link.URL)
 	require.Equal(t, large, a.request("GET", endpoint, nil, 200))
+	for _, data := range [][]byte{{}, large} {
+		var ack object
+		require.NoError(t, json.Unmarshal(a.cli(data, "sandbox_upload", "--id", id, "--path", path), &ack))
+		require.Equal(t, id, ack["id"])
+		require.Equal(t, string(data), string(a.cli(nil, "sandbox_download", "--id", id, "--path", path)))
+	}
 	a.request("GET", "/sandboxes/"+id+"/files?path=/tmp/missing", nil, 404)
 	a.request("PUT", "/sandboxes/"+id+"/files?path=/workspace/a", nil, 400)
 	a.request("GET", "/sandboxes/"+id+"/files?path=/tmp", nil, 400)
@@ -243,6 +279,11 @@ func TestTransportFiles(t *testing.T) {
 	a.tool("sandbox_download", object{"id": id, "path": "/tmp/missing"}, true, &failure)
 	require.Equal(t, "not_found", failure.Code)
 	require.Contains(t, failure.Message, "/tmp/missing")
+	var out bytes.Buffer
+	err := snc.Run(t.Context(), []string{"sandbox_download", "--id", id, "--path", "/tmp/missing"}, a.server.URL, http.NoBody, &out)
+	require.Error(t, err)
+	require.Empty(t, out.String())
+	require.JSONEq(t, string(mustJSON(&failure)), err.Error())
 }
 
 func TestTransportLifecycle(t *testing.T) {
@@ -274,6 +315,7 @@ func TestTransportLifecycle(t *testing.T) {
 	var info Info
 	a.tool("runner_info", object{}, false, &info)
 	require.Equal(t, cfg.Defaults, info.Defaults)
+	require.JSONEq(t, string(mustJSON(info)), string(a.cli(nil, "runner_info")))
 	var list object
 	a.tool("image_list", object{}, false, &list)
 	var box sandboxResult
