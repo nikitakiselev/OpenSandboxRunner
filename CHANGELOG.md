@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/nikitakiselev/OpenSandboxRunner/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* add snc CLI and verify API parity ([#7](https://github.com/nikitakiselev/OpenSandboxRunner/issues/7)) ([95b32ed](https://github.com/nikitakiselev/OpenSandboxRunner/commit/95b32ed774ca6201d0d142b128383a8f057ea582))
+
 ## [0.2.0](https://github.com/nikitakiselev/OpenSandboxRunner/compare/v0.1.0...v0.2.0) (2026-12-13)
 
 
