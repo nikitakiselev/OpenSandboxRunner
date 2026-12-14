@@ -20,7 +20,7 @@ func (s *Service) Handler() http.Handler {
 		w.Write(api.document)
 	})
 	for _, op := range api.operations {
-		mux.HandleFunc(op.route, func(w http.ResponseWriter, r *http.Request) { s.serveOperation(op, w, r) })
+		mux.HandleFunc(op.Method+" "+op.Path, func(w http.ResponseWriter, r *http.Request) { s.serveOperation(op, w, r) })
 	}
 	return mux
 }
