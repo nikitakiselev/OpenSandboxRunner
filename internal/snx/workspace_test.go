@@ -2,6 +2,7 @@ package snx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -297,7 +298,7 @@ func TestWorkspaceEnvironment(t *testing.T) {
 	require.Regexp(t, "^/var/lib/snx/trees/snx-[a-f0-9]{32}$", hooks[1].Dir)
 	require.Equal(t, "/workspace", hooks[2].Dir)
 	for _, p := range hooks[1:] {
-		require.Equal(t, map[string]string{"SNX_ID": id, "SNX_WORKSPACE": p.Dir, "SNX_SHA": sha}, p.Env)
+		require.Equal(t, map[string]string{"SNX_ID": id, "SNX_WORKSPACE": p.Dir, "SNX_SHA": sha, "SNX_PORTS_JSON": "[]"}, p.Env)
 	}
 	b, err := f.s.Inspect(ctx, id)
 	require.NoError(t, err)
@@ -460,4 +461,29 @@ func TestWorkspacePathChecks(t *testing.T) {
 			require.Equal(t, WorkspaceReady, b.Workspace.State)
 		})
 	}
+}
+
+func TestGitHookPublications(t *testing.T) {
+	ctx, f := t.Context(), fixture(t)
+	id, other := f.running(t), f.running(t)
+	publish := PublishInput{Name: "game", Port: 27015, Protocol: "udp"}
+	_, err := f.s.Publish(ctx, other, publish)
+	require.NoError(t, err)
+	game, err := f.s.Publish(ctx, id, publish)
+	require.NoError(t, err)
+	var deliveries []string
+	f.host.run = func(_ context.Context, p Process) (Handle, error) {
+		if p.Argv[3] == "post-checkout" {
+			deliveries = append(deliveries, p.Env["SNX_PORTS_JSON"])
+		}
+		return fakeHandle{wait: func() (int, error) { return 0, nil }}, nil
+	}
+	require.NoError(t, f.prepare(t, id, strings.Repeat("a", 40)))
+	require.NoError(t, f.s.Unpublish(ctx, id, game.ID))
+	require.NoError(t, f.prepare(t, id, strings.Repeat("b", 40)))
+	require.Len(t, deliveries, 2)
+	var ports []Port
+	require.NoError(t, json.Unmarshal([]byte(deliveries[0]), &ports))
+	require.Equal(t, []Port{game}, ports)
+	require.Equal(t, "[]", deliveries[1])
 }
