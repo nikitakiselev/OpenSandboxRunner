@@ -2,9 +2,11 @@ package snx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +45,23 @@ func (s *Service) workspaceCommand(ctx context.Context, id, name, dir, sha, scri
 	if isHook {
 		eid = "hook-" + newToken()
 	}
+	env := map[string]string{"LC_ALL": "C"}
+	if isHook {
+		env = map[string]string{"SNX_ID": id, "SNX_WORKSPACE": dir}
+		if sha != "" {
+			ports, err := s.ports(ctx, id)
+			if err != nil {
+				return fmt.Errorf("read hook publications: %w", err)
+			}
+			active := slices.DeleteFunc(ports, func(p Port) bool { return p.State != PortActive })
+			data, err := json.Marshal(active)
+			if err != nil {
+				return fmt.Errorf("encode hook publications: %w", err)
+			}
+			env["SNX_PORTS_JSON"] = string(data)
+			env["SNX_SHA"] = sha
+		}
+	}
 	progress := newExecProgress(s.db, eid)
 	s.activeExec.Store(owner, progress)
 	defer s.activeExec.Delete(owner)
@@ -50,13 +69,6 @@ func (s *Service) workspaceCommand(ctx context.Context, id, name, dir, sha, scri
 	if err := s.beginStep(ctx, id, owner, eid, name); err != nil {
 		close(progress.submitted)
 		return err
-	}
-	env := map[string]string{"LC_ALL": "C"}
-	if isHook {
-		env = map[string]string{"SNX_ID": id, "SNX_WORKSPACE": dir}
-		if sha != "" {
-			env["SNX_SHA"] = sha
-		}
 	}
 	p := Process{Dir: dir, Env: env, Argv: append([]string{"/bin/sh", "-ec", script, name}, args...),
 		Stdout: &progress.stdout, Stderr: &progress.stderr}
