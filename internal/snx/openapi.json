@@ -76,7 +76,7 @@
     "/sandboxes/{id}": {
       "get": {
         "operationId": "sandbox_inspect",
-        "summary": "Inspect sandbox, Git URL, checkout status, hooks and ports.",
+        "summary": "Get a one-time snapshot of the sandbox, Git URL, checkout, hooks and ports. Use sandbox_wait for readiness instead of polling sandbox_inspect.",
         "parameters": [{"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true}],
         "responses": {
           "200": {
@@ -94,6 +94,25 @@
           "200": {
             "description": "Success",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Ack"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/sandboxes/{id}/wait": {
+      "get": {
+        "operationId": "sandbox_wait",
+        "summary": "Wait for a running sandbox with an empty or ready workspace after create or start. After Git push, pass sha to wait for that exact commit and its hooks. Use sandbox_inspect for a one-time snapshot.",
+        "description": "Returns the sandbox snapshot on success. A timeout or conflict (failed workspace, stopping, stopped, deleting or failed sandbox) returns HTTP 409 with the last observed state and workspace in details. Ending the wait does not stop checkout or hooks.",
+        "parameters": [
+          {"name": "id", "in": "path", "schema": {"type": "string", "minLength": 1}, "required": true},
+          {"name": "sha", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Full commit SHA required in the ready workspace."}},
+          {"name": "timeout", "in": "query", "schema": {"type": "string", "minLength": 1, "default": "2m", "description": "Positive Go duration, such as 30s or 2m."}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Ready",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Sandbox"}}}
           },
           "default": {"$ref": "#/components/responses/Error"}
         }
@@ -331,7 +350,9 @@
             "type": "object",
             "properties": {
               "requested": {"$ref": "#/components/schemas/Resources"},
-              "available": {"$ref": "#/components/schemas/Resources"}
+              "available": {"$ref": "#/components/schemas/Resources"},
+              "state": {"type": "string", "description": "Last observed sandbox state."},
+              "workspace": {"$ref": "#/components/schemas/Workspace"}
             }
           },
           "id": {"type": "string", "minLength": 1}

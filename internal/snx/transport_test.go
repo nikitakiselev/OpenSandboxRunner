@@ -346,6 +346,43 @@ func TestTransportLifecycle(t *testing.T) {
 	a.request("GET", "/sandboxes/"+box.ID, nil, 404)
 }
 
+func TestTransportWait(t *testing.T) {
+	f := fixture(t)
+	a := newTestTransport(t, f.s)
+	var box, got sandboxResult
+	a.tool("sandbox_create", object{"template": "ubuntu-base", "publish": []object{{"port": 8000, "protocol": "tcp"}}}, false, &box)
+	id := box.ID
+	a.tool("sandbox_wait", object{"id": id}, false, &got)
+	require.Equal(t, box, got)
+	path := "/sandboxes/" + id + "/wait"
+	for _, query := range []string{"sha=", "sha=abc", "sha=" + strings.Repeat("A", 40), "timeout=", "timeout=0s", "timeout=-1s", "timeout=bad"} {
+		var failure Fault
+		require.NoError(t, json.Unmarshal(a.request("GET", path+"?"+query, nil, 400), &failure))
+		require.Equal(t, "invalid_argument", failure.Code)
+	}
+	sha := strings.Repeat("b", 40)
+	checkFailure := func(code string, state WorkspaceState) {
+		t.Helper()
+		var failure Fault
+		a.tool("sandbox_wait", object{"id": id, "sha": sha, "timeout": "100ms"}, true, &failure)
+		require.Equal(t, code, failure.Code)
+		require.Equal(t, "running", failure.Details["state"])
+		require.Equal(t, string(state), failure.Details["workspace"].(object)["state"])
+		raw := a.request("GET", path+"?sha="+sha+"&timeout=100ms", nil, 409)
+		require.JSONEq(t, string(mustJSON(failure)), string(raw))
+	}
+	checkFailure("timeout", WorkspaceEmpty)
+	f.host.exits["post-init"] = []int{17}
+	require.Error(t, f.prepare(t, id, sha))
+	checkFailure("conflict", WorkspaceFailed)
+	_, err := f.s.Retry(t.Context(), id)
+	require.NoError(t, err)
+	a.tool("sandbox_inspect", object{"id": id}, false, &box)
+	a.tool("sandbox_wait", object{"id": id, "sha": sha}, false, &got)
+	require.Equal(t, box, got)
+	require.JSONEq(t, string(mustJSON(box)), string(a.cli(nil, "sandbox_wait", "--id", id, "--sha", sha)))
+}
+
 func TestTransportErrors(t *testing.T) {
 	f := fixture(t)
 	a := newTestTransport(t, f.s)
