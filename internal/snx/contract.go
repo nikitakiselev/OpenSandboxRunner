@@ -107,11 +107,12 @@ func (s *Service) call(ctx context.Context, name string, input json.RawMessage, 
 	var args struct {
 		CreateInput
 		Command
-		Cursor int64
-		ExecID string `json:"exec_id"`
-		PortID string `json:"port_id"`
-		Path   string
-		Data   *string `json:"data_base64"`
+		SHA, Timeout string
+		Cursor       int64
+		ExecID       string `json:"exec_id"`
+		PortID       string `json:"port_id"`
+		Path         string
+		Data         *string `json:"data_base64"`
 	}
 	if err = json.Unmarshal(input, &args); err != nil {
 		return nil, fault("invalid_argument", id, err)
@@ -152,13 +153,15 @@ func (s *Service) call(ctx context.Context, name string, input json.RawMessage, 
 			items = append(items, item)
 		}
 		result = object{"items": items}
-	case "sandbox_create", "sandbox_inspect", "sandbox_set_ttl", "sandbox_retry":
+	case "sandbox_create", "sandbox_inspect", "sandbox_wait", "sandbox_set_ttl", "sandbox_retry":
 		var box Sandbox
 		switch name {
 		case "sandbox_create":
 			box, err = s.Create(ctx, args.CreateInput)
 		case "sandbox_inspect":
 			box, err = s.Inspect(ctx, id)
+		case "sandbox_wait":
+			box, err = s.Wait(ctx, id, args.SHA, args.Timeout)
 		case "sandbox_set_ttl":
 			box, err = s.SetTTL(ctx, id, *args.TTL)
 		case "sandbox_retry":

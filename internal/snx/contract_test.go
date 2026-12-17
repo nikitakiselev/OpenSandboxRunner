@@ -23,7 +23,7 @@ import (
 func TestContractParity(t *testing.T) {
 	f := fixture(t)
 	api, mcp := contracts(t, f.s)
-	require.ElementsMatch(t, strings.Fields(`runner_info image_list sandbox_create sandbox_list sandbox_inspect
+	require.ElementsMatch(t, strings.Fields(`runner_info image_list sandbox_create sandbox_list sandbox_inspect sandbox_wait
 sandbox_start sandbox_stop sandbox_remove sandbox_set_ttl sandbox_retry sandbox_exec sandbox_execution
 sandbox_ports sandbox_publish sandbox_unpublish sandbox_upload sandbox_download`), slices.Collect(maps.Keys(api)))
 	require.Equal(t, api, mcp)
@@ -41,6 +41,8 @@ sandbox_ports sandbox_publish sandbox_unpublish sandbox_upload sandbox_download`
 	require.Equal(t, "/workspace", exec["workdir"].(map[string]any)["default"])
 	cursor := api["sandbox_execution"].Input["properties"].(map[string]any)["cursor"].(map[string]any)
 	require.Equal(t, float64(0), cursor["default"])
+	timeout := api["sandbox_wait"].Input["properties"].(object)["timeout"].(object)
+	require.Equal(t, "2m", timeout["default"])
 }
 
 type SchemaPair struct{ Input, Output map[string]any }
@@ -201,7 +203,8 @@ func contracts(t *testing.T, s *Service) (map[string]SchemaPair, map[string]Sche
 	}
 	const prefix = "/sandboxes/{id}"
 	require.Equal(t, map[string]string{
-		"runner_info": "GET /info", "image_list": "GET /images", "sandbox_create": "POST /sandboxes", "sandbox_list": "GET /sandboxes",
+		"sandbox_wait": "GET " + prefix + "/wait",
+		"runner_info":  "GET /info", "image_list": "GET /images", "sandbox_create": "POST /sandboxes", "sandbox_list": "GET /sandboxes",
 		"sandbox_inspect": "GET " + prefix, "sandbox_start": "POST " + prefix + "/start", "sandbox_stop": "POST " + prefix + "/stop",
 		"sandbox_remove": "DELETE " + prefix, "sandbox_set_ttl": "PATCH " + prefix + "/ttl", "sandbox_retry": "POST " + prefix + "/retry",
 		"sandbox_exec": "POST " + prefix + "/exec", "sandbox_execution": "GET " + prefix + "/executions/{exec_id}",
@@ -214,6 +217,7 @@ func contracts(t *testing.T, s *Service) (map[string]SchemaPair, map[string]Sche
 func testCLIRequest(t *testing.T, name, method, path string, properties object, params []testParameter, binary bool) {
 	t.Helper()
 	samples := object{
+		"sha": strings.Repeat("a", 40), "timeout": "3s",
 		"id": "sandbox/with a space#", "exec_id": "exec/42", "port_id": "port-42", "path": "/tmp/file +%&.bin",
 		"cursor": 42, "template": "ubuntu-base", "name": "example", "cpu": 2, "ram": "2GiB",
 		"disk": "4GiB", "gpu": false, "ttl": 0, "workdir": "/tmp/a b", "sync": false,

@@ -52,10 +52,12 @@ See the Incus guides for [creating images][incus-create] and
 
 - Check `runner_info` for capacity. Call `sandbox_create` with the chosen
   template and a TTL such as `1h`. Save `id`, `git_url`, and `expires_at`.
-- Find existing sandboxes with `sandbox_list`. Use `sandbox_inspect` to wait
-  for `state=running`. A fresh workspace has `workspace.state=empty`. Use
-  `sandbox_start` to resume a stopped sandbox. `sandbox_stop` interrupts
-  running commands.
+- Find existing sandboxes with `sandbox_list`. Use `sandbox_start` to resume a
+  stopped sandbox. `sandbox_stop` interrupts running commands.
+- After `sandbox_create` or `sandbox_start`, call `sandbox_wait` with `id` and
+  no `sha`. A fresh workspace is ready for a push when its state is `empty`.
+  Use `sandbox_inspect` for a snapshot or diagnostics. Do not poll it for
+  readiness.
 - Use `sandbox_set_ttl` if you need more time. Retrieve outputs before expiry.
   Use `sandbox_remove` when done with a sandbox created for this task, unless
   the user asks to keep it. Remove pre-existing sandboxes only on request.
@@ -70,9 +72,11 @@ sha=$(git rev-parse --verify HEAD) &&
 ```
 
 Commit uncommitted changes in a separate worktree. Follow-up pushes must
-fast-forward. Use another sandbox for diverged history. Poll `sandbox_inspect`
-with a delay until `state=running`, `workspace.state=ready`, and
-`workspace.active_sha` matches `sha`.
+fast-forward. Use another sandbox for diverged history. After a successful
+push, call `sandbox_wait` with `id` and the full `sha` from `git rev-parse`.
+It waits for that exact commit and its hooks. The default `timeout` is `2m`.
+On timeout, check `details.workspace` before deciding whether to wait longer.
+The checkout and hooks can still be running.
 
 ## Commands, files, and services
 
