@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0](https://github.com/nikitakiselev/OpenSandboxRunner/compare/v0.3.0...v0.4.0) (2026-12-17)
+
+
+### Features
+
+* **snx:** expose active port publications to Git hooks ([c08be38](https://github.com/nikitakiselev/OpenSandboxRunner/commit/c08be38962fddc154071b849f29e08be80a487c6))
+* wait for sandbox or commit readiness ([#11](https://github.com/nikitakiselev/OpenSandboxRunner/issues/11)) ([3929d3f](https://github.com/nikitakiselev/OpenSandboxRunner/commit/3929d3f9dd6c7bb3081ff8693715a35279fe91b5))
+
 ## [0.3.0](https://github.com/nikitakiselev/OpenSandboxRunner/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
